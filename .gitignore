@@ -2,34 +2,45 @@
 __pycache__/
 /_studio/services/__pycache__
 /_studio/__pycache__
-_studio/tools/r2_config.json
 _studio/tools/media_config.json
 _studio/.local/
+/_studio/native/photo_metrics/target/
+/_studio/services/_photo_metrics.pyd
+/_studio/services/_photo_metrics.abi3.so
+/.cloudflare/
 
-# 原图存储桶已完全迁移至 Cloudflare R2，本地原图不纳入 Git 仓库版本管理
-photos/images/
-# 本地外部 Markdown 软件（如 Typora）图片预览目录联接，不纳入 Git 版本管理
-data/*/photos
-data/*/photos/
+# AI 分析工具的临时输出。
+/.archify/
+/graphify-out/
 
-# SQLite 仅为本机可重建索引；JSON、Markdown 与媒体是持久化真源。
+# Chromium 自动生成的排查日志不进入版本库。
+debug.log
+
+# 图片保留在本机与对象存储，正文随资料索引一同提交。
+/photos/images/
+/photos/previews/
+/photos/thumbnails/
+
+# 自建音视频原件由本机备份和对象存储保管。
+/audios/
+/videos/
+
+# 图库 SQLite 是可重建索引，JSON 及媒体是持久化真源。
 data/*.db
 data/*.db-*
 data/.relay-receipts.json
-data/.cms-cache-*.db
 data/.gallery-cache-*.db
 data/**/.maers-*.tmp
 
 node_modules/
-_studio/tooling/test-results/
-_studio/tooling/playwright-report/
 
-# 只用于静态托管的可重建访客端产物
-/dist/
+# wrangler 本地缓存与 dry-run 产物
+/.wrangler/
+/.wrangler-*/
+.dev.vars
+.dev.vars.*
 
-# 开源模板的本机账号、凭据、环境与备份均不入库。
-.cloudflare/
-.wrangler/
+# 公开模板的本机环境、凭据和备份。
 .env
 .env.*
 !.env.example
@@ -40,3 +51,4 @@ _studio/tooling/playwright-report/
 *.log
 *.zip
 *.bak
+/musicdl_outputs/

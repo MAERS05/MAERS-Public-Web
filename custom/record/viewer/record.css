@@ -1,5 +1,0 @@
-/* 记录使用共用的文件浏览与阅读器，保留较宽的文字卡片。 */
-.folder-grid { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 16px; }
-.folder-grid .grid-item { min-height: 160px; padding: 22px; }
-.grid-item .item-title { font-size: 16px; line-height: 1.6; font-weight: 600; }
-.grid-item .item-icon { color: var(--text-sub); }

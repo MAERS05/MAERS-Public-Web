@@ -1,52 +1,50 @@
-"""本机私密管理入口：会话鉴权与密码学调用，委托内容工作区和媒体授权组件。"""
+"""本机私密管理入口：会话鉴权、密钥调用与私密媒体访问。"""
 import atexit
 import base64
 import contextlib
-import copy
 import hashlib
 import json
 import os
 import secrets
 import shutil
 import subprocess
+
 import config
 from .private_state import PrivateState
-from .private_media import PrivateMedia
-from .private_records import PrivateRecords, read_source, supported, has_private_markers, outer_envelopes
+from .private_media import PrivateMedia, session_cookie_matches
 
 _state = PrivateState()
-_media_access = PrivateMedia(_state, lambda cipher, group: _records.decrypt(cipher, group))
-_records = PrivateRecords(_state, _media_access, lambda *args: crypt(*args))
-
 active = _state.active
 group_unlocked = _state.group_unlocked
-read = _records.read
-prepare = _records.prepare
-envelope = _records.envelope
-reference = _records.reference
-albums = _records.albums
-save_album = _records.save_album
-document = _records.document
-write_document = _records.write_document
-new_document = _records.new_document
-catalog = _records.catalog
-decrypt = _records.decrypt
-encrypt = _records.encrypt
-media_keys = _media_access.keys
-media_url = _media_access.url
-media_bytes = _media_access.read
-view = _media_access.view
-cookie_header = _media_access.cookie_header
-media_authorized = _media_access.authorized
+
+
+def media_authorized(header):
+    return _media_access.authorized(header)
+
+
+def cookie_header():
+    return _media_access.cookie_header()
+
+
+def decrypt(cipher, group='default'):
+    if not group_unlocked(group):
+        raise ValueError('请先解锁对应密码组')
+    return crypt('decrypt', [cipher], group)[0]
+
+
+_media_access = PrivateMedia(_state)
 
 
 def session_keys():
     return dict(_state.keys)
 
 
-def session_lease():
-    return _state.lease
+def entry_cookie_header():
+    return f'maers_admin_entry={_state.lease}; HttpOnly; SameSite=Strict; Path=/api/crypto/admin-status'
 
+
+def entry_authorized(header):
+    return bool(_state.keys and session_cookie_matches(header, 'maers_admin_entry', _state.lease))
 
 
 def group_token(group):
@@ -79,29 +77,47 @@ def key_matches(group, raw, ring):
     return isinstance(expected, str) and secrets.compare_digest(key_identity(raw), expected)
 
 
-def require_ready(path):
+def publish_entry_proof(ring, raw):
+    """Emit only the hash of the site's login proof, tied to the current password slot."""
+    from . import crypto_keyring, storage
+    from pathlib import Path
+
+    wrap = (ring.get('pw') or {}).get('wrap')
+    if not isinstance(wrap, str) or not wrap:
+        return
+    path = Path(config.DATA_DIR) / 'admin-entry-proof.json'
+    digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
+    record = {'slot': digest(wrap), 'proofHash': digest(digest('maers-admin-entry-v1|' + wrap + '|' + raw))}
+    if crypto_keyring._read(path) != record:
+        storage.write_json(path, record)
+
+
+def require_ready(path, *, writing=False):
     """未完成后台验证时拒绝业务写入，不能把私密目标误作公开目标处理。"""
-    if not _state.authorized.get() or path.startswith('/api/crypto/') or path in (
+    keyring_write = writing and path in ('/api/crypto/keyring', '/api/crypto/rotation')
+    if not _state.authorized.get() or (path.startswith('/api/crypto/') and not keyring_write) or path in (
             '/data/crypto-keyring.json',
-            '/api/album/job', '/api/admin/backup', '/api/admin/backup_location',
-            '/api/admin/import_backup', '/api/admin/pick_directory', '/api/media/retry',
-            '/api/git/commit-push'):
+            '/api/admin/backup', '/api/admin/backup_location',
+            '/api/admin/import_backup', '/api/admin/pick_directory', '/api/media/retry'):
         return
     from .crypto_keyring import KEYRING_FILE
     if active():
-        ring = read_source(KEYRING_FILE) if os.path.isfile(KEYRING_FILE) else {}
+        ring = _read_json(KEYRING_FILE) if os.path.isfile(KEYRING_FILE) else {}
         if not all(key_matches(group, raw, ring) for group, raw in _state.keys.items()):
             close({})
             raise PermissionError('密钥环已变化，请重新验证主密码')
-    if not active() and (os.path.isfile(KEYRING_FILE) or status()['has_encrypted']):
+    if not active() and os.path.isfile(KEYRING_FILE):
         raise PermissionError('请先验证主密码，再进入本机后台')
 
 
 def status():
     from .crypto_keyring import KEYRING_FILE
-    from .crypto_rotation import _files, encrypted_count
-    return {'configured': os.path.isfile(KEYRING_FILE),
-            'has_encrypted': any(encrypted_count(read_source(path)) for path in _files())}
+    return {'configured': os.path.isfile(KEYRING_FILE)}
+
+
+def _read_json(path):
+    with open(path, encoding='utf-8') as source:
+        return json.load(source)
 
 
 def start(body):
@@ -111,7 +127,7 @@ def start(body):
         raise ValueError('Invalid private management keys')
     if not os.path.isfile(KEYRING_FILE):
         raise ValueError('本机尚未配置密钥环，请刷新后台')
-    ring = read_source(KEYRING_FILE)
+    ring = _read_json(KEYRING_FILE)
     for group, raw in keys.items():
         try:
             decoded = base64.b64decode(raw, validate=True)
@@ -123,6 +139,7 @@ def start(body):
     if not shutil.which('node'):
         close({})
         raise RuntimeError('私密管理需要 Node.js，请安装项目要求的 Node.js 后重试')
+    publish_entry_proof(ring, keys['default'])
     if body.get('remember'):
         from . import local_crypto_access
         local_crypto_access.remember(keys)
@@ -144,68 +161,6 @@ def crypt(operation, values, group='default'):
     if result.returncode:
         raise ValueError('加密数据无法还原，请检查主密码或恢复备份')
     return json.loads(result.stdout)
-
-
-def _album_gallery_view(path):
-    value = read_source(path)
-    for category, entry in albums().items():
-        rows = []
-        for row in entry['payload']['photos']:
-            tags = row.get('tags', [])
-            if isinstance(tags, str) and tags:
-                tags = json.loads(tags)
-            rows.append({**row, '_private': True, 'tags': tags})
-        value[category] = rows
-    return value
-
-
-def static(path):
-    if not active():
-        return None
-    text = document(path)
-    if text is not None:
-        return 'text/plain; charset=utf-8', text.encode('utf-8')
-    if os.path.abspath(path) == os.path.abspath(os.path.join(config.DATA_DIR, 'photos-data.json')):
-        return 'application/json; charset=utf-8', json.dumps(view(_album_gallery_view(path))).encode()
-    if supported(path) and os.path.isfile(path):
-        return 'application/json; charset=utf-8', json.dumps(view(read(path, read_source(path)))).encode()
-    return None
-
-
-def protection(source):
-    path = os.path.abspath(os.path.join(config.DATA_DIR, source))
-    if not active():
-        raise PermissionError('请先验证主密码')
-    if not supported(path):
-        raise ValueError('Invalid private management source')
-    read(path, read_source(path))
-    return {'references': list(_state.references[path])}
-
-
-def _replace_cipher(value, cipher, payload):
-    if isinstance(value, list):
-        return [_replace_cipher(child, cipher, payload) for child in value]
-    if not isinstance(value, dict):
-        return value
-    if value.get('_enc') == cipher:
-        return copy.deepcopy(payload)
-    return {key: _replace_cipher(child, cipher, payload) for key, child in value.items()}
-
-
-def unprotect(body):
-    from . import storage, album_lock, cms
-    path, raw, reference = _records.current_reference(body.get('reference'))
-    cipher = reference['envelope']['_enc']
-    payload = decrypt(cipher, reference['group'])
-    with context(False):
-        if reference['album']:
-            return album_lock.unlock_category(cipher, payload)
-        if reference['cms']:
-            module = os.path.basename(path).removesuffix('-tree.json')
-            cms._unlock(module, {'id': reference['id'], 'tree': payload}, cms.get_context())
-        else:
-            storage.write_json(path, _replace_cipher(raw, cipher, payload))
-    return 200, {'status': 'success', 'record': payload}
 
 
 def close(body):

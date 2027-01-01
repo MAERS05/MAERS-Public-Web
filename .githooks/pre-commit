@@ -1,2 +1,2 @@
 #!/bin/sh
-exec python -B _studio/tools/bump_versions.py --staged
+exec python -B _studio/tools/check_media_sync.py --pre-commit

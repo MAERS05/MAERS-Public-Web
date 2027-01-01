@@ -1,21 +1,161 @@
 # -*- coding: utf-8 -*-
 """套件 06：隔离沙盒下相册分类管理、多级图像流水线、MD5 查重、R2 直传与分类加解锁迁移"""
 
+import base64
 import os
 import time
 import io
+import uuid
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
+from zipfile import ZipFile
 
 from .helpers import make_test_png_bytes
-from .sandbox import SandboxTestCase, photos
-from services import local_media
-from services import media_store
+from .sandbox import SandboxTestCase, cms, config, photos
+from services import category_covers, local_media, photo_gazetteer, photo_location, resource_categories
 
-TIERS = ('images', 'thumbnails', 'previews')
+
+def _gps_photo(latitude='N', longitude='E', color='blue', minutes=12, *, cleared=False):
+    from PIL import ExifTags, Image
+    from PIL.TiffImagePlugin import IFDRational as R
+    exif = Image.Exif()
+    exif[ExifTags.IFD.GPSInfo] = {
+        1: latitude, 2: (R(31), R(minutes), R(9, 2)), 3: longitude, 4: (R(121), R(30), R(0)),
+    }
+    if cleared:
+        exif[ExifTags.IFD.GPSInfo] = {1: '\x00', 2: (R(0, 0),) * 3, 3: '\x00', 4: (R(0, 0),) * 3}
+    exif[274] = 6
+    with io.BytesIO() as output, Image.new('RGB', (16, 24), color) as image:
+        image.save(output, 'JPEG', exif=exif)
+        return output.getvalue()
 
 
 class Test06_AlbumAndPhotosSandbox(SandboxTestCase):
     """在隔离沙盒中测试相册分类增删改查、多级图像生成 (Origin/AVIF/WebP)、去重与物理清理"""
+
+    def test_legacy_cloud_photo_names_follow_the_capture_time_convention(self):
+        timestamp = 1766558653
+        legacy_name = '8cc86517-9f20-439d-ba16-f0d0211c1018.jpg'
+        local_name = '20261224_145240_1234567812344abc8def123456789abc.jpg'
+        rows = [
+            {'id': 'cloud', 'name': legacy_name, 'path': f'photos/images/album/{legacy_name}',
+             'created_at': timestamp, 'tags': []},
+            {'id': 'local', 'name': local_name, 'path': f'photos/images/album/{local_name}',
+             'created_at': timestamp, 'tags': []},
+        ]
+        cms.save_json(photos.GALLERY_JSON_FILE, {'album': rows})
+        self.assertEqual(photos.normalize_legacy_cloud_photo_names(), 1)
+        renamed = self.gallery_json()['album']
+        self.assertEqual(renamed[0]['name'], time.strftime('%Y%m%d_%H%M%S', time.localtime(timestamp)) + '.jpg')
+        self.assertEqual(renamed[0]['path'], f'photos/images/album/{legacy_name}')
+        self.assertEqual(renamed[1]['name'], local_name)
+        self.assertEqual(photos.normalize_legacy_cloud_photo_names(), 0)
+
+    def test_photo_rename_validates_timestamp_and_baseline_without_touching_media(self):
+        from services import media_jobs
+        from contextlib import closing
+
+        with mock.patch.object(photos, 'DISABLE_MEDIA_SYNC', False):
+            first = self.upload_png('album', 'first.png', 'red')
+            code, other = self.call_post('/upload', {'category': ['album'], 'name': ['other.png'],
+                                                     'dateLabel': ['20240101_121314']},
+                                         file_data=make_test_png_bytes('blue'))
+            self.assertEqual(code, 200, other)
+        before = self.gallery_json()['album']
+        original = next(row for row in before if row['id'] == first['id'])
+        keys = ('path', 'thumb', 'preview')
+        files = {field: os.stat(self.root_path(first[field])).st_mtime_ns for field in keys}
+        pending = media_jobs.pending()
+        edit = {'id': first['id'], 'name': '20240229_235959.png', 'previousName': first['name']}
+        endpoint = '/api/photos/update_tags'
+        for name in ('18991231_235959.png', '19000229_000000.png', '20230229_235959.png', '21000229_000000.png',
+                     '100000101_000000.png', '20240229_240000.png', '20240229_235960.png',
+                     '20240229_235959.jpg', '../20240229_235959.png', '20240229_235959_1.png'):
+            with self.subTest(name=name):
+                self.assertEqual(self.call_post(endpoint, body={**edit, 'name': name})[0], 400)
+        self.assertEqual(self.call_post(endpoint, body={**edit, 'previousName': None})[0], 400)
+        duplicate = {**edit, 'name': photos.display_name(other['name']), 'tags': ['不能写入']}
+        self.assertEqual(self.call_post(endpoint, body=duplicate)[0], 409)
+        self.assertEqual(self.gallery_json()['album'], before)
+        for stem in ('19000101_000000', '20000229_120000', '21000301_000000', '24000229_123456', '99991231_235959'):
+            with self.subTest(stem=stem):
+                name = stem + '.png'
+                self.assertEqual(self.call_post(endpoint, body={**edit, 'name': name})[0], 200)
+                edit['previousName'] = name
+        self.assertEqual(self.call_post(endpoint, body=edit)[0], 200)
+        self.assertEqual(self.call_post(endpoint, body=edit)[0], 200)
+        stale = {**edit, 'name': '20240301_000000.png', 'tags': ['不能写入']}
+        self.assertEqual(self.call_post(endpoint, body=stale)[0], 409)
+        self.assertEqual(self.gallery_json()['album'], [
+            {**row, 'name': edit['name']} if row == original else row for row in before
+        ])
+        with closing(photos.get_db()) as db:
+            self.assertEqual(db.execute('SELECT name FROM photos WHERE id=?', (first['id'],)).fetchone()['name'],
+                             edit['name'])
+        self.assertEqual({field: os.stat(self.root_path(first[field])).st_mtime_ns for field in keys}, files)
+        self.assertEqual(media_jobs.pending(), pending)
+        os.remove(self.root_path(first['path']))
+        restored = self.upload_png('album', 'repair.png', 'red')
+        self.assertEqual(restored['name'], edit['name'])
+        self.assertEqual([restored[field] for field in keys], [first[field] for field in keys])
+
+    def test_photo_exif_dates_round_trip_at_the_supported_year_limits(self):
+        from PIL import Image
+
+        for captured, label in (('1900:01:01 00:00:00', '19000101_000000'),
+                                ('9999:12:31 23:59:59', '99991231_235959')):
+            with self.subTest(captured=captured), io.BytesIO() as output, Image.new('RGB', (16, 16)) as image:
+                exif = Image.Exif()
+                exif[36867] = captured
+                image.save(output, 'JPEG', exif=exif)
+                _, name, timestamp = photos.new_upload_name(output.getvalue(), '.jpg', False)
+                self.assertTrue(name.startswith(label + '_'))
+                self.assertEqual(photos.registered_photo_name(timestamp, name), label + '.jpg')
+
+    def test_album_upload_uses_the_shared_photo_tags_and_respects_the_setting(self):
+        from PIL import Image
+
+        with io.BytesIO() as output, Image.new('RGB', (200, 24), 'blue') as image:
+            image.paste('orange', (0, 0, 104, 24))
+            image.save(output, 'PNG')
+            data = output.getvalue()
+        query = {'category': ['album'], 'name': ['two-colors.png']}
+        code, uploaded = self.call_post('/upload', query, file_data=data)
+        self.assertEqual(code, 200, uploaded)
+        self.assertEqual(self.gallery_json()['album'][0]['tags'], ['中', '平', '橙', '蓝'])
+        self.assertEqual(self.call_post('/api/photos/update_tags', body={'id': uploaded['id'], 'tags': ['湖边']})[0], 200)
+        code, repeated = self.call_post('/upload', query, file_data=data)
+        self.assertEqual((code, repeated['id']), (200, uploaded['id']))
+        self.assertEqual(self.gallery_json()['album'][0]['tags'], ['湖边'])
+
+        settings = '/api/admin/site-settings'
+        view_text = {'album': {'all': '测试文案'}}
+        self.assertEqual(self.call_post(settings, body={'name': '测试', 'viewText': view_text})[0], 200)
+        self.assertEqual(self.call_post(settings, body={'autoTags': 'false'})[0], 400)
+        self.assertEqual(self.call_post(settings, body={'autoTags': False}),
+                         (200, {'name': '测试', 'viewText': view_text, 'autoTags': False}))
+        self.assertIs(self.call_post(settings, body={'name': '改名'})[1]['autoTags'], False)
+        self.assertEqual(self.call_post('/upload', query, file_data=make_test_png_bytes('orange'))[0], 200)
+        self.assertEqual(self.gallery_json()['album'][0]['tags'], [])
+
+    def test_registered_photo_uses_current_photo_tags_and_preserves_edits(self):
+        from services import relay_media
+        import routes
+        path = 'photos/images/album/cloud-photo.png'
+        photo_id = str(uuid.uuid4())
+        payload = {'scope':'photos','operation':'upload','id':'','payload':{'path':path,'name':'cloud-photo.png','photoId':photo_id}}
+        query={'_relay_source':['https://relay.example'],'_relay_key':['sync_request_'+photo_id]}
+        draft=relay_media.DraftImage(make_test_png_bytes('blue'),'default',None)
+        with mock.patch.object(relay_media,'read',return_value=draft) as read:
+            first=routes.dispatch_post('/api/relay/cloud-resource',query,payload,relay_secret='fixture')
+            self.assertEqual(first[0],200,first)
+            row=self.gallery_json()['album'][0]
+            self.assertIn('蓝',row['tags'])
+            self.assertGreater(row['width'],0)
+            self.assertEqual(self.call_post('/api/photos/update_tags',body={'id':photo_id,'tags':['湖边']})[0],200)
+            self.assertEqual(routes.dispatch_post('/api/relay/cloud-resource',query,payload,relay_secret='fixture'),first)
+            read.assert_called_once_with(path)
+        self.assertEqual(self.gallery_json()['album'][0]['tags'],['湖边'])
 
     def test_16_missing_upload_repairs_existing_identity_and_tags(self):
         """丢失原图后重新上传，保留原身份、三级路径、标签与已有转换格式。"""
@@ -42,40 +182,6 @@ class Test06_AlbumAndPhotosSandbox(SandboxTestCase):
                 with Image.open(self.root_path(repaired['path'])) as image:
                     self.assertEqual(image.format, 'AVIF' if convert else 'PNG')
 
-    def test_15_cloud_mixed_formats_keep_independent_derivatives_and_retry_identity(self):
-        """旧云端同编号的混合格式登记、重试及删除，不能覆盖另一张图片。"""
-        from PIL import Image
-        jpeg = io.BytesIO()
-        Image.new('RGB', (40, 40), 'blue').save(jpeg, format='JPEG')
-        names = ['20261028_120000_42.png', '20261028_120000_42.jpg']
-        payloads = {f'photos/images/travel/{names[0]}': make_test_png_bytes('red'),
-                    f'photos/images/travel/{names[1]}': jpeg.getvalue()}
-        bodies = [{'category': 'travel', 'name': name, 'path': f'photos/images/travel/{name}'} for name in names]
-        with mock.patch.object(photos, '_download_r2_image', side_effect=lambda key: payloads[key]) as download:
-            code, first = self.call_post('/api/photos/register', body=bodies[0])
-            self.assertEqual(code, 200, first)
-            before = {}
-            for field in ('path', 'thumb', 'preview'):
-                with open(self.root_path(first[field]), 'rb') as source:
-                    before[field] = source.read()
-            code, second = self.call_post('/api/photos/register', body=bodies[1])
-            self.assertEqual(code, 200, second)
-            self.assertNotEqual(first['thumb'], second['thumb'])
-            self.assertNotEqual(first['preview'], second['preview'])
-            code, repeated = self.call_post('/api/photos/register', body=bodies[0])
-            self.assertEqual(code, 200, repeated)
-            self.assertEqual(download.call_count, 2)
-        for field in ('id', 'path', 'thumb', 'preview'):
-            self.assertEqual(first[field], repeated[field], '重复登记不能生成新身份或衍生路径')
-        self.assertEqual(len(self.gallery_json()['travel']), 2)
-        self.assertEqual(first['path'], bodies[0]['path'], '登记不能改写已经上传的原图键')
-        for field, expected in before.items():
-            with open(self.root_path(first[field]), 'rb') as source:
-                self.assertEqual(source.read(), expected)
-        self.assertEqual(self.call_post('/delete', body={'path': second['path']})[0], 200)
-        for field, expected in before.items():
-            with open(self.root_path(first[field]), 'rb') as source:
-                self.assertEqual(source.read(), expected)
 
     def test_14_media_regression_mixed_formats_have_independent_derivatives(self):
         """同一拍摄时间上传混合格式，不能覆盖或连带删除另一张图的衍生文件。"""
@@ -83,12 +189,12 @@ class Test06_AlbumAndPhotosSandbox(SandboxTestCase):
         jpeg = io.BytesIO()
         Image.new('RGB', (40, 40), 'blue').save(jpeg, format='JPEG')
         with mock.patch.object(photos, 'get_exif_datetime', return_value=(time.localtime(1700000000), 1700000000)):
-            first = self.upload_png('travel', 'first.png', 'red')
+            first = self.upload_png('album', 'first.png', 'red')
             before = {}
             for field in ('path', 'thumb', 'preview'):
                 with open(self.root_path(first[field]), 'rb') as source:
                     before[field] = source.read()
-            code, second = self.call_post('/upload', {'category': ['travel'], 'name': ['second.jpg']},
+            code, second = self.call_post('/upload', {'category': ['album'], 'name': ['second.jpg']},
                                           file_data=jpeg.getvalue())
         self.assertEqual(code, 200, second)
         self.assertNotEqual(first['thumb'], second['thumb'])
@@ -96,40 +202,42 @@ class Test06_AlbumAndPhotosSandbox(SandboxTestCase):
         for image in (first, second):
             self.assertEqual(len({os.path.splitext(os.path.basename(image[field]))[0]
                                   for field in ('path', 'thumb', 'preview')}), 1)
-        self.assertEqual(self.call_post('/delete', body={'path': second['path']})[0], 200)
+        self.assertEqual(self.call_post('/api/photos/delete', body={'id': second['id']})[0], 200)
         for field, expected in before.items():
             with open(self.root_path(first[field]), 'rb') as source:
                 self.assertEqual(source.read(), expected)
 
-    def test_cloud_worker_filename_is_shared_without_overwriting_another_image(self):
-        """新版原图、缩略图和预览图同名，已分配的冲突路径在重试时保持稳定。"""
+    def test_worker_filename_collision_keeps_independent_derivatives(self):
         from PIL import Image
-        jpeg = io.BytesIO()
-        Image.new('RGB', (40, 40), 'blue').save(jpeg, format='JPEG')
-        stem = '20261106_061821_1234567812344abc8def123456789abc'
-        paths = [f'photos/images/travel/{stem}.{extension}' for extension in ('jpg', 'png')]
-        payloads = dict(zip(paths, (jpeg.getvalue(), make_test_png_bytes('red'))))
-        endpoint = '/api/photos/register'
-        with mock.patch.object(photos, '_download_r2_image', side_effect=payloads.__getitem__):
-            code, first = self.call_post(endpoint, body={'category': 'travel', 'path': paths[0]})
-            self.assertEqual(code, 200, first)
-            self.assertEqual(first['path'], paths[0])
-            self.assertEqual(first['thumb'], f'photos/thumbnails/travel/{stem}.webp')
-            self.assertEqual(first['preview'], f'photos/previews/travel/{stem}.avif')
-            code, second = self.call_post(endpoint, body={'category': 'travel', 'path': paths[1]})
-            self.assertEqual(code, 200, second)
-            self.assertNotEqual(first['thumb'], second['thumb'])
-            self.assertNotEqual(first['preview'], second['preview'])
-            self.assertEqual(self.call_post('/delete', body={'path': first['path']})[0], 200)
-            self.assertEqual(self.call_post(endpoint, body={'category': 'travel', 'path': paths[1]}), (200, second))
+        from services import relay_media
+        import routes
+        jpeg=io.BytesIO()
+        Image.new('RGB',(40,40),'blue').save(jpeg,format='JPEG')
+        stem='20261106_061821_1234567812344abc8def123456789abc'
+        paths=[f'photos/images/album/{stem}.{extension}' for extension in ('jpg','png')]
+        for path,content in zip(paths,(jpeg.getvalue(),make_test_png_bytes('red'))):
+            photo_id=str(uuid.uuid4())
+            draft=relay_media.DraftImage(content,'default',None)
+            payload={'scope':'photos','operation':'upload','id':'','payload':{'path':path,'name':path.split('/')[-1],'photoId':photo_id}}
+            query={'_relay_source':['https://relay.example'],'_relay_key':['sync_request_'+photo_id]}
+            with mock.patch.object(relay_media,'read',return_value=draft):
+                result=routes.dispatch_post('/api/relay/cloud-resource',query,payload,relay_secret='fixture')
+            self.assertEqual(result[0],200,result)
+        by_path={row['path']:row for row in self.gallery_json()['album']}
+        first,second=[by_path[path] for path in paths]
+        self.assertNotEqual(first['thumb'],second['thumb'])
+        self.assertNotEqual(first['preview'],second['preview'])
+        from pathlib import Path
+        original = [Path(self.root_path(first[key])).read_bytes() for key in ('thumb', 'preview')]
+        os.remove(self.root_path(second['path']))
+        restored = self.upload_png('album', 'repair.png', 'red')
+        for key in ('id', 'path', 'name', 'thumb', 'preview'):
+            self.assertEqual(restored[key], second[key])
+        self.assertEqual([Path(self.root_path(first[key])).read_bytes() for key in ('thumb', 'preview')], original)
+        self.assertEqual(self.call_post('/api/photos/delete',body={'id':first['id']})[0],200)
+        self.assertTrue(os.path.isfile(self.root_path(second['thumb'])))
 
-    def add_category(self, cat_id, title, **extra):
-        code, res = self.call_post('/api/add_category', body={'id': cat_id, 'title': title, **extra})
-        self.assertEqual(code, 200, res)
-        return res
 
-    def tag_file(self, cat_id):
-        return self.data_path('tags', f'photos-{cat_id}-tag-categories.json')
 
     def assert_tiers_exist(self, up, exist=True, keys=('path', 'thumb', 'preview')):
         for key in keys:
@@ -137,151 +245,167 @@ class Test06_AlbumAndPhotosSandbox(SandboxTestCase):
             with self.subTest(tier=key, path=up[key]):
                 self.assertEqual(os.path.isfile(path), exist, f"{key} 物理文件存在性不符合预期: {up[key]}")
 
-    def lock_category(self, cat_id, enc):
-        code, start = self.call_post('/api/album/lock_category', body={'id': cat_id, 'enc': enc})
-        self.assertEqual(code, 200, start)
-        return self.wait_album_job(start['job'])
-
-    # ---------- 分类管理 ----------
-
-    def test_01_add_category(self):
-        """创建相册分类并初始化三级物理目录与标签文件"""
-        res = self.add_category('travel', '旅行摄影', subtitle='2026', cover='')
-        self.assertEqual(res['status'], 'success')
-        for sub in TIERS:
-            self.assertTrue(os.path.isdir(os.path.join(self.temp_photos, sub, 'travel')))
-        self.assertTrue(os.path.isfile(self.tag_file('travel')))
-
-    def test_02_update_and_reorder_category(self):
-        """更新分类信息与顺序"""
-        self.add_category('cat1', '分类1')
-        self.add_category('cat2', '分类2')
-        self.assertEqual(self.call_post('/api/update_category', body={'id': 'cat1', 'title': '分类1-更新'})[0], 200)
-        self.assertEqual(self.call_post('/api/reorder_category', body=['cat2', 'cat1'])[0], 200)
-
-        conf = self.album_config()
-        self.assertEqual([c['id'] for c in conf], ['cat2', 'cat1'])
-        self.assertEqual(conf[1]['title'], '分类1-更新')
-
-    def test_03_delete_category_purges_dirs(self):
-        """delete_physical=True 彻底粉碎三级物理目录与标签文件"""
-        self.add_category('temp_cat', '临时相册')
-        code, res = self.call_post('/api/delete_category', body={'id': 'temp_cat', 'delete_physical': True})
-        self.assertEqual(code, 200)
-        self.assertTrue(res.get('tag_file_deleted'))
-        for sub in TIERS:
-            self.assertFalse(os.path.exists(os.path.join(self.temp_photos, sub, 'temp_cat')))
-
-    def test_category_entry_removal_preserves_images_and_can_be_restored(self):
-        """仅移除入口不会动图片和索引，重新加入同一分类即可恢复访问。"""
-        self.add_category('other', '其它')
-        image = self.upload_png('other', 'kept.png', 'red')
-        before = self.gallery_json()
-        self.assertEqual(self.call_post('/api/delete_category', body={'id': 'other', 'delete_physical': False})[0], 200)
-        self.assertFalse(any(item.get('id') == 'other' for item in self.album_config()))
-        self.assertEqual(self.gallery_json(), before)
-        self.assert_tiers_exist(image)
-        self.assertTrue(os.path.isfile(self.tag_file('other')))
-        self.add_category('other', '其它')
-        self.assertTrue(any(item.get('id') == 'other' for item in self.album_config()))
-        self.assertEqual(self.gallery_json(), before)
-
-    def test_category_physical_delete_clears_only_its_index_and_uploads(self):
-        """删除目录同时清理本分类索引和待上传任务，保留其他相册与既有云端删除任务。"""
-        from services import media_jobs
-        self.add_category('removed', '删除目标')
-        self.add_category('kept', '保留相册')
-        image = self.upload_png('removed', 'removed.png', 'red')
-        kept = self.upload_png('kept', 'kept.png', 'blue')
-        for field in ('path', 'thumb', 'preview'):
-            media_jobs.enqueue('ensure', image[field], deferred=True)
-        media_jobs.enqueue('ensure', kept['path'], deferred=True)
-        old_delete = 'photos/images/removed/previously-deleted.png'
-        media_jobs.enqueue('delete', old_delete)
-        remote_before = {name: dict(rows) for name, rows in self.mock_s3.buckets.items()}
-        code, result = self.call_post('/api/delete_category', body={'id': 'removed', 'delete_physical': True})
-        self.assertEqual(code, 200, result)
-        self.assertNotIn('removed', self.gallery_json())
-        self.assertEqual(self.gallery_json()['kept'][0]['id'], kept['id'])
-        self.assert_tiers_exist(image, False)
-        self.assert_tiers_exist(kept)
-        self.assertFalse(os.path.exists(self.tag_file('removed')))
-        self.assertEqual({job['key'] for job in media_jobs.pending()}, {kept['path'], old_delete})
-        self.assertEqual(self.mock_s3.buckets, remote_before)
-        with photos.get_db() as connection:
-            self.assertEqual(connection.execute('SELECT COUNT(*) FROM photos WHERE category=?', ('removed',)).fetchone()[0], 0)
-
-    def test_category_delete_failure_rolls_back_files_index_tags_and_tasks(self):
-        """文件删除或最后配置写入失败时，还原原图、索引、标签和待办。"""
-        from services import album, media_jobs
-        self.add_category('rollback', '需要保留')
-        image = self.upload_png('rollback', 'image.png', 'green')
-        media_jobs.enqueue('ensure', image['path'], deferred=True)
-        before = self.gallery_json()
-        jobs = media_jobs.pending()
-        originals = {}
-        for field in ('path', 'thumb', 'preview'):
-            with open(self.root_path(image[field]), 'rb') as source:
-                originals[image[field]] = source.read()
-        failures = [(album.os, 'rmdir'), (album.cms, 'save_json')]
-        for target, name in failures:
-            with self.subTest(failure=name), mock.patch.object(target, name, side_effect=OSError('simulated failure')):
-                code, _ = self.call_post('/api/delete_category', body={'id': 'rollback', 'delete_physical': True})
-            self.assertEqual(code, 500)
-            self.assertTrue(any(item.get('id') == 'rollback' for item in self.album_config()))
-            self.assertEqual(self.gallery_json(), before)
-            self.assertEqual(media_jobs.pending(), jobs)
-            self.assertTrue(os.path.isfile(self.tag_file('rollback')))
-            for path, content in originals.items():
-                with open(self.root_path(path), 'rb') as source:
-                    self.assertEqual(source.read(), content)
-
     # ---------- 图像流水线 ----------
 
     def test_04_upload_generates_three_tiers(self):
         """上传图片生成原图、WebP 缩略图、AVIF 预览图并同步 photos-data.json"""
-        up = self.upload_png('travel', 'scenery.png', (20, 120, 220))
+        up = self.upload_png('album', 'scenery.png', (20, 120, 220))
         self.assertEqual(up['status'], 'success')
         self.assertTrue(up['thumb'].endswith('.webp'))
         self.assertTrue(up['preview'].endswith('.avif'))
         self.assert_tiers_exist(up)
-        self.assertEqual(len(self.gallery_json().get('travel', [])), 1)
+        self.assertEqual(len(self.gallery_json().get('album', [])), 1)
 
     def test_05_upload_deduplication(self):
         """相同 MD5 的图片重复上传触发查重秒传，不重复入库"""
         png = (100, 200, 50)
-        first = self.upload_png('travel', 'dup.png', png)
-        second = self.upload_png('travel', 'dup_copy.png', png)
+        first = self.upload_png('album', 'dup.png', png)
+        second = self.upload_png('album', 'dup_copy.png', png)
         self.assertEqual(second.get('msg'), 'duplicate_found')
         self.assertEqual(first['path'], second['path'])
-        self.assertEqual(len(self.gallery_json()['travel']), 1)
+        self.assertEqual(len(self.gallery_json()['album']), 1)
 
-    def test_06_update_tags_and_cleanup(self):
-        """更新图片标签并支持相册标签清理"""
-        up = self.upload_png('travel', 'tagged.png', (200, 50, 100))
-        self.call_post('/api/cms/save_tag_categories', {'module': ['photos-travel']},
-                       [{'name': '地点', 'tags': ['冰岛', '挪威']}])
+    def test_album_deduplicates_jpeg_with_gps_values_cleared(self):
+        from pathlib import Path
+        import routes
+        from services import media_jobs, relay_media, resource_order
+
+        original, mobile = _gps_photo(), _gps_photo(cleared=True)
+        self.assertNotEqual(original, mobile)
+        query = {'category': ['album'], 'name': ['photo.jpg']}
+        with mock.patch.object(photo_location, '_lookup', return_value='拍摄地点'):
+            code, local = self.call_post('/upload', query, file_data=original)
+        self.assertEqual(code, 200, local)
+        before, = self.gallery_json()['album']
+        order = resource_order.read_orders()
+        path = f'photos/images/album/{uuid.uuid4().hex}.jpg'
+        body = {'scope': 'photos', 'operation': 'upload', 'id': '', 'payload': {
+            'path': path, 'name': 'mobile.jpg', 'photoId': str(uuid.uuid4())}}
+        relay = {'_relay_source': ['https://relay.example'], '_relay_key': ['sync_request_' + str(uuid.uuid4())]}
+        with mock.patch.object(relay_media, 'read', return_value=relay_media.DraftImage(mobile, 'default', None)):
+            code, result = routes.dispatch_post('/api/relay/cloud-resource', relay, body, relay_secret='fixture')
+        self.assertEqual(code, 200, result)
+        self.assertEqual(result.get('msg'), 'duplicate_found')
+        self.assertEqual(self.gallery_json()['album'], [before])
+        self.assertEqual(resource_order.read_orders(), order)
+        self.assertEqual(Path(self.root_path(local['path'])).read_bytes(), original)
+        self.assertFalse(Path(self.root_path(path)).exists())
+        self.assertFalse(media_jobs.pending())
+
+        # 相同名称、尺寸和 GPS 结构，图像内容不同仍要正常入库。
+        other = _gps_photo(color='red', cleared=True)
+        code, second = self.call_post('/upload', query, file_data=other)
+        self.assertEqual(code, 200, second)
+        self.assertNotEqual(local['id'], second['id'])
+        code, repeat = self.call_post('/upload', query, file_data=_gps_photo(color='red'))
+        self.assertEqual(code, 200, repeat)
+        self.assertEqual(repeat['id'], second['id'])
+        self.assertEqual(len(self.gallery_json()['album']), 2)
+
+    def test_06_update_tags(self):
+        """更新图片标签"""
+        up = self.upload_png('album', 'tagged.png', (200, 50, 100))
+        cms.save_tag_categories([{'name': '地点', 'tags': ['冰岛', '挪威']}], 'photos')
         self.assertEqual(self.call_post('/api/photos/update_tags', body={'id': up['id'], 'tags': ['冰岛']})[0], 200)
 
-        _, res = self.call_post('/api/cms/cleanup_tags', {'module': ['photos-travel']}, {})
-        self.assertEqual(res['removed_tags'], ['挪威'])
+    def test_photo_markdown_is_persisted_with_tags(self):
+        up = self.upload_png('album', 'games.png', 'blue')
+        endpoint = '/api/photos/update_tags'
+        identity = {'id': up['id']}
+        markdown = '第一行\n\n**第二行**'
+        edit = {**identity, 'tags': ['旅行'], 'previousTags': self.gallery_json()['album'][0]['tags'],
+                'customMarkdown': markdown, 'previousMarkdown': ''}
+        self.assertEqual(self.call_post(endpoint, body=edit)[0], 200)
+        self.assertEqual(self.call_post(endpoint, body=edit)[0], 200)
 
-    def test_07_reorder(self):
-        """拖拽排序准确更新 gallery.db 与 photos-data.json"""
-        up1 = self.upload_png('travel', 'p1.png', (10, 10, 10))
-        time.sleep(0.01)
-        up2 = self.upload_png('travel', 'p2.png', (20, 20, 20))
-        # 反转顺序以确认排序真正生效（而非保持上传顺序）
-        code, _ = self.call_post('/reorder', {'category': ['travel']}, body=[{'path': up2['path']}, {'path': up1['path']}])
-        self.assertEqual(code, 200)
-        self.assertEqual([p['id'] for p in self.gallery_json()['travel']], [up2['id'], up1['id']])
+        # 单独修改标签时保留已经保存的照片想法。
+        self.assertEqual(self.call_post(endpoint, body={**identity, 'tags': ['地点']})[0], 200)
+        stale = {**edit, 'tags': ['旧标签'], 'previousTags': ['地点'], 'customMarkdown': '过期修改'}
+        self.assertEqual(self.call_post(endpoint, body=stale)[0], 409)
+        row = self.gallery_json()['album'][0]
+        self.assertEqual(row['tags'], ['地点'])
+        self.assertEqual(row['customMarkdown'], markdown)
+
+        clear = {**identity, 'tags': ['地点'], 'customMarkdown': '', 'previousMarkdown': markdown}
+        self.assertEqual(self.call_post(endpoint, body=clear)[0], 200)
+        self.assertNotIn('customMarkdown', self.gallery_json()['album'][0])
+
+    def test_shared_tag_renames_update_only_gallery_members(self):
+        groups = [{'name': '地点', 'tags': ['旧名', '移除']}]
+        cms.save_tag_categories(groups, 'photos')
+        images = [self.upload_png('album', 'a.png', 'blue'), self.upload_png('album', 'b.png', 'green')]
+        protected = self.upload_png('album', 'protected.png', 'red')
+        attachment = self.upload_png('_games', 'diagram.png', 'yellow')
+        for image in (*images, protected, attachment):
+            photos.update_tags(image['id'], ['旧名', '移除', '新名'])
+        local_media.set_private([protected['path']])
+        endpoint = '/api/cms/tag_catalog'
+        query = {'module': ['photos']}
+        initial = self.call_get(endpoint, query)[1]
+        self.assertEqual(initial['categories'], groups)
+        catalog = {'categories': [{'name': '地点', 'tags': ['新名']}]}
+        self.assertEqual(self.call_post(endpoint, query, {**catalog, 'changes': [
+            {'oldName': '旧名', 'newName': '新名'}, {'oldName': '移除', 'newName': None},
+        ]}), (200, catalog))
+        self.assertEqual(self.call_get(endpoint, query), (200, catalog))
+        rows = {row['id']: row for entries in self.gallery_json().values() for row in entries}
+        for image in images:
+            self.assertEqual(rows[image['id']]['tags'], ['新名'])
+        for image in (protected, attachment):
+            self.assertEqual(rows[image['id']]['tags'], ['旧名', '移除', '新名'])
+
+    def test_shared_tag_group_order_is_persisted_in_one_catalog(self):
+        query = {'module': ['photos']}
+        endpoint = '/api/cms/tag_catalog'
+        original = [{'name': '色温', 'tags': ['暖色', '未使用']}, {'name': '自然', 'tags': ['山地']}]
+        cms.save_tag_categories(original, 'photos')
+        self.assertEqual(self.call_get(endpoint, query)[1]['categories'], original)
+        requested = {'categories': [{'name': '自然', 'tags': ['山地', '暖色']},
+                                    {'name': '新分类', 'tags': []}, {'name': '色温', 'tags': ['未使用']}]}
+        self.assertEqual(self.call_post(endpoint, query, requested), (200, requested))
+        self.assertEqual(self.load_json(self.data_path('tags', 'photos-album-tag-categories.json')),
+                         requested['categories'])
+
+    def test_shared_photo_tag_change_rolls_back_when_catalog_write_fails(self):
+        photo = self.upload_png('album', 'a.png', 'green')
+        photos.update_tags(photo['id'], ['旧名'])
+        original = [{'name': '地点', 'tags': ['旧名']}]
+        cms.save_tag_categories(original, 'photos')
+        before = self.gallery_json()
+        write_json = cms.storage.write_json
+
+        def fail_catalog(path, value):
+            if os.path.basename(path) == 'photos-album-tag-categories.json':
+                raise OSError('disk error')
+            write_json(path, value)
+
+        with mock.patch.object(cms.storage, 'write_json', side_effect=fail_catalog):
+            code, result = self.call_post('/api/cms/tag_catalog', {'module': ['photos']}, {
+                'categories': [{'name': '行程', 'tags': ['新名']}],
+                'changes': [{'oldName': '旧名', 'newName': '新名'}],
+            })
+        self.assertEqual(code, 500, result)
+        self.assertEqual(self.gallery_json(), before)
+        self.assertEqual(cms.get_tag_categories('photos'), original)
+
+    def test_resource_order_uses_shared_photo_ids(self):
+        first = self.upload_png('album', 'p1.png', (10, 10, 10))
+        second = self.upload_png('album', 'p2.png', (20, 20, 20))
+        original = [second['id'], first['id']]
+        route = '/api/catalog/resource-order'
+        self.assertEqual(self.call_get(route)[1]['orders']['photos'], original)
+        order = list(reversed(original))
+        self.assertEqual(self.call_post(route, body={'scope': 'photos', 'previous': original, 'order': order}),
+                         (200, {'order': order}))
+        self.assertEqual(self.call_get(route)[1]['orders']['photos'], order)
+        self.assertEqual([row['id'] for row in self.gallery_json()['album']], original)
 
     def test_08_delete_removes_physical_files(self):
         """删除图片同步物理删除原图、缩略图与预览图"""
-        up = self.upload_png('travel', 'del.png', (80, 80, 80))
-        self.assertEqual(self.call_post('/delete', body={'path': up['path']})[0], 200)
+        up = self.upload_png('album', 'del.png', (80, 80, 80))
+        self.assertEqual(self.call_post('/api/photos/delete', body={'id': up['id']})[0], 200)
         self.assert_tiers_exist(up, exist=False)
-        self.assertEqual(self.gallery_json().get('travel', []), [])
+        self.assertEqual(self.gallery_json().get('album', []), [])
 
     def test_09_cms_cover_upload_via_photos_pipeline(self):
         """CMS 模块封面 (literaturecovers) 复用图像流水线生成缩略图"""
@@ -289,90 +413,147 @@ class Test06_AlbumAndPhotosSandbox(SandboxTestCase):
         self.assertTrue(up['thumb'].startswith('photos/thumbnails/literaturecovers/'))
         self.assert_tiers_exist(up, keys=('thumb',))
 
-    def test_10_register_r2_cloud_upload(self):
-        """register_r2 将移动端直传 R2 的原图登记入库并生成 WebP/AVIF 衍生图"""
-        rel = 'photos/images/travel/mobile_r2_shot.png'
-        os.makedirs(os.path.dirname(self.root_path(rel)), exist_ok=True)
-        with open(self.root_path(rel), 'wb') as f:
-            f.write(make_test_png_bytes((70, 130, 180)))
 
-        code, res = self.call_post('/api/photos/register', body={
-            'category': 'travel', 'path': f"https://images.example.com/{rel}",
-            'name': 'mobile_r2_shot.png', 'scope': 'public', 'tags': ['旅行'],
-        })
-        self.assertEqual((code, res['status']), (200, 'success'))
-        self.assertTrue(res['thumb'].endswith('.webp'))
-        self.assertTrue(res['preview'].endswith('.avif'))
-        self.assert_tiers_exist(res, keys=('thumb', 'preview'))
-        row = next(p for p in self.gallery_json()['travel'] if p['name'] == 'mobile_r2_shot.png')
-        self.assertEqual(row['tags'], ['旅行'])
+    # ---------- EXIF 拍摄地点 ----------
+    def test_gps_amap_converts_original_before_tagging_and_preserves_edits(self):
+        query = {'category': ['album'], 'name': ['photo.jpg'], 'convert': ['avif']}
+        data = _gps_photo()
+        converted = {'status': '1', 'locations': '121.5041234,31.1987654'}
+        reverse = {'status': '1', 'regeocode': {
+            'addressComponent': {'country': '中国', 'province': '上海市', 'city': [], 'district': '浦东新区'},
+            'aois': [{'name': '园区', 'distance': '0', 'area': '10000'},
+                     {'name': '附近餐厅', 'distance': '8', 'area': '100'},
+                     {'name': '展览馆', 'distance': 0, 'area': '3000'}],
+        }}
+        with (mock.patch.dict(os.environ, {'AMAP_WEB_SERVICE_KEY': 'a' * 32}),
+              mock.patch.object(photo_location.catalog_http, 'read_json', side_effect=[converted, reverse]) as request):
+            code, uploaded = self.call_post('/upload', query, file_data=data)
+            self.assertEqual(code, 200, uploaded)
+            self.assertEqual(self.gallery_json()['album'][0]['tags'], ['暗', '冷', '蓝', '上海市 · 展览馆'])
+            self.assertEqual(self.call_post('/api/photos/update_tags', body={'id': uploaded['id'], 'tags': ['自选']})[0], 200)
+            self.assertEqual(self.call_post('/upload', query, file_data=data)[1]['id'], uploaded['id'])
+            self.assertEqual(self.gallery_json()['album'][0]['tags'], ['自选'])
+        convert, lookup = [urlsplit(call.args[0]) for call in request.call_args_list]
+        self.assertEqual(parse_qs(convert.query)['coordsys'], ['gps'])
+        self.assertEqual(parse_qs(convert.query)['locations'], ['121.500000,31.201250'])
+        self.assertEqual(parse_qs(lookup.query)['location'], ['121.504123,31.198765'])
+        self.assertEqual(parse_qs(lookup.query)['extensions'], ['all'])
 
-    # ---------- 分类加解锁 ----------
+    def test_gps_nominatim_keeps_signs_caches_and_skips_private_public_requests(self):
+        result = {'address': {'city': '示例市', 'road': '公园路', 'house_number': '8'},
+                  'category': 'tourism', 'name': '博物馆', 'lat': '-31.20125', 'lon': '-121.5'}
+        query = {'category': ['album'], 'name': ['photo.jpg']}
+        with (mock.patch.dict(os.environ, {'MAERS_NOMINATIM_URL': photo_location._PUBLIC_OSM,
+                                           'AMAP_WEB_SERVICE_KEY': 'a' * 32}),
+              mock.patch.object(photo_location, '_next_osm_request', 0),
+              mock.patch.object(photo_location.catalog_http, 'read_json', return_value=result) as request):
+            for color in ('blue', 'red'):
+                code, response = self.call_post('/upload', query, file_data=_gps_photo('S', 'W', color))
+                self.assertEqual(code, 200, response)
+                self.assertEqual(self.gallery_json()['album'][0]['tags'][-1], '示例市 · 博物馆')
+            self.assertIsNone(photo_location._nominatim(31, 121, private=True))
+            request.assert_called_once()
+            req = request.call_args.args[0]
+            self.assertIn('MAERS', req.get_header('User-agent'))
+            params = parse_qs(urlsplit(req.full_url).query)
+            self.assertEqual((params['lat'], params['lon'], params['zoom']), (['-31.201250'], ['-121.500000'], ['18']))
+            self.assertNotIn('key', params)
+        self.assertEqual(photo_location._osm_label(result, -31.21, -121.5), '示例市 · 公园路')
 
-    def test_11_export_and_lock_category(self):
-        """export_category 导出 -> lock_category 迁入私有桶并抹除公开图、标签文件与明文配置"""
-        self.add_category('priv_cat', '私密相册', subtitle='2026')
-        self.call_post('/api/cms/save_tag_categories', {'module': ['photos-priv_cat']}, [{'name': '人物', 'tags': ['家人']}])
-        ups = [self.upload_png('priv_cat', 'a.png', (11, 22, 33)),
-               self.upload_png('priv_cat', 'b.png', (44, 55, 66))]
+    def test_gps_missing_invalid_disabled_and_network_failure_do_not_block_upload(self):
+        query = {'category': ['album'], 'name': ['photo.jpg']}
+        with (mock.patch.dict(os.environ, {'AMAP_WEB_SERVICE_KEY': 'a' * 32,
+                                           'MAERS_NOMINATIM_URL': photo_location._PUBLIC_OSM}),
+              mock.patch.object(photo_location, '_next_osm_request', 0),
+              mock.patch.object(photo_location.catalog_http, 'read_json', side_effect=TimeoutError) as request):
+            for data in (make_test_png_bytes(), _gps_photo(minutes=61), _gps_photo(latitude='?')):
+                self.assertEqual(self.call_post('/upload', query, file_data=data)[0], 200)
+            self.assertEqual(self.call_post('/upload', {'category': ['covers']}, file_data=_gps_photo())[0], 200)
+            request.assert_not_called()
+            self.assertEqual(self.call_post('/upload', query, file_data=_gps_photo())[0], 200)
+            self.assertEqual(self.gallery_json()['album'][0]['tags'], ['暗', '冷', '蓝'])
+            self.assertEqual(self.call_post('/api/admin/site-settings', body={'autoTags': False})[0], 200)
+            self.assertEqual(self.call_post('/upload', query, file_data=_gps_photo(color='red'))[0], 200)
+            self.assertEqual(self.gallery_json()['album'][0]['tags'], [])
+            self.assertEqual(request.call_count, 2)
 
-        code, exp = self.call_post('/api/album/export_category', body={'id': 'priv_cat'})
-        self.assertEqual(code, 200)
-        self.assertEqual(exp['category']['id'], 'priv_cat')
-        self.assertEqual((len(exp['photos']), exp['file_count']), (2, 6))
-        self.assertIn('家人', exp['tags_file'])
+    def test_gps_upload_uses_geonames_table_when_both_services_fail(self):
+        def archive(extract, entry):
+            content = io.BytesIO()
+            with ZipFile(content, 'w') as zipped:
+                zipped.writestr(f'{extract}.txt', '\t'.join([*entry, *([''] * 10)]) + '\n')
+            content.seek(0)
+            return content
 
-        cipher = 'enc:iv_album.cipher_album_payload'
-        job = self.lock_category('priv_cat', cipher)
-        self.assertEqual(job['state'], 'success', f"相册加锁任务失败: {job}")
-        self.assertEqual(job['result']['moved'], 6)
+        with mock.patch.object(photo_gazetteer, 'urlopen', side_effect=[
+            archive('cities500', ['1', 'Example Town', '', '', '31.21', '121.5', 'P', 'PPL', 'CN']),
+            archive('CN', ['2', 'Museum', '', '展览馆', '31.20125', '121.5', 'S', 'MUS', 'CN']),
+        ]):
+            self.assertEqual(photo_gazetteer.rebuild()[0], 2)
 
-        store = media_store.get_store()
-        for up in ups:
-            for k in (up['path'], up['thumb'], up['preview']):
-                self.assertIn(k, self.mock_s3.buckets['priv-bucket'])
-                self.assertEqual(local_media.path(k).read_bytes(),
-                                 self.mock_s3.buckets['priv-bucket'][k]['data'])
-            self.assert_tiers_exist(up)
-        self.assertFalse(os.path.exists(self.tag_file('priv_cat')), "加锁后分类标签配置文件必须被删除")
-        self.assertNotIn('priv_cat', self.gallery_json())
-        self.assertEqual(self.album_config(), [{'_enc': cipher}])
+        query = {'category': ['album'], 'name': ['photo.jpg']}
+        with (mock.patch.dict(os.environ, {'AMAP_WEB_SERVICE_KEY': 'a' * 32,
+                                           'MAERS_NOMINATIM_URL': photo_location._PUBLIC_OSM}),
+              mock.patch.object(photo_location, '_next_osm_request', 0),
+              mock.patch.object(photo_location.catalog_http, 'read_json', side_effect=TimeoutError) as request):
+            code, response = self.call_post('/upload', query, file_data=_gps_photo())
+            self.assertEqual(code, 200, response)
+            self.assertEqual(self.gallery_json()['album'][0]['tags'][-1], '展览馆附近')
+            self.assertEqual(request.call_count, 2)
+        self.assertEqual(photo_gazetteer.lookup(31.21, 121.5), 'Example Town')
+        self.assertIsNone(photo_gazetteer.lookup(31.5, 121.5))
+        stalled = mock.Mock()
+        stalled.result.side_effect = TimeoutError
+        self.assertEqual(photo_location.finish_lookup(((31.21, 121.5), stalled)), 'Example Town')
+        stalled.cancel.assert_called_once()
 
-    def test_12_unlock_category_restores_everything(self):
-        """unlock_category 从私有桶迁回三尺寸图像、重建 SQLite 行与标签文件并清空私有桶"""
-        self.add_category('restore_cat', '待恢复相册')
-        self.call_post('/api/cms/save_tag_categories', {'module': ['photos-restore_cat']}, [{'name': '胶片', 'tags': ['Portra400']}])
-        up = self.upload_png('restore_cat', 'film.png', (99, 88, 77))
-        _, exp = self.call_post('/api/album/export_category', body={'id': 'restore_cat'})
+    def test_gps_nearby_business_is_not_a_reliable_venue(self):
+        result = {'address': {'city': '巴黎', 'road': 'Avenue Anatole France', 'house_number': '5'},
+                  'osm_type': 'node', 'category': 'amenity', 'name': 'Comptoir Gustave',
+                  'lat': '48.8582276', 'lon': '2.2944994'}
+        self.assertEqual(photo_location._osm_label(result, 48.85826, 2.2945), '巴黎 · 5 Avenue Anatole France')
 
-        cipher = 'enc:iv_restore.cipher_restore'
-        self.assertEqual(self.lock_category('restore_cat', cipher)['state'], 'success')
-        self.assertTrue(os.path.exists(self.root_path(up['path'])), '加锁后本机原图保留原目录')
+    def test_gps_nominatim_uses_original_point_when_amap_has_no_coverage(self):
+        with (mock.patch.dict(os.environ, {'AMAP_WEB_SERVICE_KEY': 'a' * 32}),
+              mock.patch.object(photo_location.catalog_http, 'read_json', side_effect=[
+                  {'status': '1', 'locations': '126.980000,37.565000'},
+                  {'status': '1', 'regeocode': {'addressComponent': {'country': '韩国', 'province': []}}},
+              ]),
+              mock.patch.object(photo_location, '_nominatim', return_value='首尔 · 市政厅') as osm):
+            self.assertEqual(photo_location._lookup(37.566, 126.978, False), '首尔 · 市政厅')
+            osm.assert_called_once_with(37.566, 126.978, False)
 
-        payload = {'category': exp['category'], 'photos': exp['photos'], 'tags_file': exp['tags_file']}
-        code, start = self.call_post('/api/album/unlock_category', body={'enc': cipher, 'payload': payload})
-        self.assertEqual(code, 200)
-        job = self.wait_album_job(start['job'])
-        self.assertEqual(job['state'], 'success', f"相册解锁任务失败: {job}")
-        self.assertEqual(job['result']['restored'], 3)
+    def test_gps_nominatim_spaces_requests_and_skips_during_backoff(self):
+        from urllib.error import HTTPError
+        limited = HTTPError('https://example.org/reverse', 429, 'Too Many Requests', {'Retry-After': '120'}, None)
+        with (mock.patch.dict(os.environ, {'MAERS_NOMINATIM_URL': photo_location._PUBLIC_OSM}),
+              mock.patch.object(photo_location, '_next_osm_request', 0),
+              mock.patch.object(photo_location, 'time') as clock,
+              mock.patch.object(photo_location.catalog_http, 'read_json',
+                                side_effect=[{'address': {'city': '伦敦'}}, limited]) as request):
+            clock.monotonic.side_effect = [10, 10, 10.1, 11.1, 11.1, 80]
+            self.assertEqual(photo_location._nominatim(51.5, 0.1, False), '伦敦')
+            with self.assertRaises(HTTPError):
+                photo_location._nominatim(51.6, 0.1, False)
+            clock.sleep.assert_called_once()
+            self.assertAlmostEqual(clock.sleep.call_args.args[0], 1)
+            self.assertIsNone(photo_location._nominatim(51.7, 0.1, False))
+            self.assertEqual(request.call_count, 2)
 
-        self.assertIn(up['path'], self.mock_s3.buckets['pub-bucket'])
-        self.assert_tiers_exist(up)
-        for k in (up['path'], up['thumb'], up['preview']):
-            self.assertNotIn(k, self.mock_s3.buckets['priv-bucket'], f"解锁后私有桶副本未清除: {k}")
-        self.assertTrue(os.path.isfile(self.tag_file('restore_cat')))
-        self.assertEqual(len(self.gallery_json().get('restore_cat', [])), 1)
-        self.assertEqual(self.album_config()[0]['id'], 'restore_cat')
-
-    def test_13_lock_abort_preserves_data_on_r2_failure(self):
-        """R2 私有桶上传失败时立即中止，绝不删除本地图片、数据库行或明文配置"""
-        self.add_category('safe_cat', '故障保护测试')
-        up = self.upload_png('safe_cat', 'keep.png', (12, 34, 56))
-
-        self.mock_s3.fail_on_upload = True
-        self.assertEqual(self.lock_category('safe_cat', 'enc:iv.fail')['state'], 'error')
-
-        self.assert_tiers_exist(up)
-        self.assertEqual(len(self.gallery_json().get('safe_cat', [])), 1, "R2 故障中止时不应删除 gallery 记录")
-        self.assertEqual(self.album_config()[0].get('id'), 'safe_cat')
-        self.assertTrue(os.path.isfile(self.tag_file('safe_cat')), "R2 故障中止时不应删除标签文件")
+    def test_gps_amap_connection_config_and_probe(self):
+        route = '/api/catalog/amap'
+        key = 'test-amap-credential'
+        with (mock.patch.dict(os.environ, {'AMAP_WEB_SERVICE_KEY': ''}),
+              mock.patch('services.local_crypto_access._protect', side_effect=lambda data, decrypt=False: data[::-1]),
+              mock.patch.object(photo_location, '_amap', return_value='北京市 · 天安门') as probe):
+            self.assertFalse(self.call_get(route + '/status')[1]['configured'])
+            self.assertEqual(self.call_post(route + '/config', body={'token': key}),
+                             (200, {'configured': True, 'localConfigured': True, 'source': 'local'}))
+            code, result = self.call_post(route + '/test', body={})
+            self.assertEqual(code, 200, result)
+            self.assertEqual(probe.call_args.args[-1], key)
+            probe.side_effect = ValueError(key)
+            code, result = self.call_post(route + '/test', body={})
+            self.assertEqual(code, 502)
+            self.assertNotIn(key, str(result))
+            self.assertFalse(self.call_post(route + '/config', body={'remove': True})[1]['configured'])

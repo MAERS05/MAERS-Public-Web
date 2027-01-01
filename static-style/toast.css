@@ -1,7 +1,0 @@
-/* 操作反馈与弹窗共用语义色，避免漂浮的荧光条。 */
-.toast-container { position: fixed; top: 24px; right: 24px; z-index: 19000; display: flex; flex-direction: column; gap: 10px; pointer-events: none; }
-.toast { max-width: 440px; min-width: 240px; padding: 13px 18px; border: 0; border-radius: 10px; background: var(--surface); color: var(--text-main); box-shadow: 0 8px 32px #00000020; font-size: 13px; line-height: 1.7; pointer-events: auto; opacity: 0; transform: translateY(-6px); transition: opacity 160ms ease-out, transform 160ms ease-out; }
-.toast.show { opacity: 1; transform: none; }
-.toast.toast-error, .toast.toast-warning { color: var(--danger); background: var(--danger-soft); }
-.toast.toast-success { color: var(--accent); background: var(--accent-soft); }
-@media (prefers-reduced-motion: reduce) { .toast { transition: none; } }

@@ -1,0 +1,14 @@
+// 观看站点的部署入口、静态资源绑定及需要先经过 Worker 的路由。
+
+{
+  "name": "maers-public-web",
+  "main": "./frontend/dist/_worker.js",
+  "compatibility_date": "2025-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./frontend/dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/img", "/api/music-auth/*", "/api/admin-entry", "/api/library/musicdl/lyrics", "/api/library/radio/playback", "/api/ping", "/api/pull", "/api/ack", "/api/drafts/*", "/photos/*", "/private/*", "/av/*"],
+    "not_found_handling": "single-page-application"
+  }
+}

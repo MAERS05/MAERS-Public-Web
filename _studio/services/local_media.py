@@ -1,8 +1,6 @@
 """原图和衍生图统一留在图库目录，本机私密标记用于发布与清理。"""
 import json
 import os
-import re
-from filecmp import cmp
 from pathlib import Path
 
 import config
@@ -70,45 +68,3 @@ def files(root):
             if source.resolve() != source:
                 raise ValueError('图片目录包含符号链接或目录联接')
             yield source.relative_to(root).as_posix(), source
-
-
-@storage.serialized
-def migrate_legacy():
-    """先核对全部目标，登记私密标记后逐个迁移，重复执行可收尾。"""
-    local = Path(config.PROJECT_ROOT).resolve() / '_studio' / '.local'
-    cache = local / 'private-media'
-    cache_roots = [item for item in cache.glob('*')
-                   if item.is_dir() and re.fullmatch(r'[a-f0-9]{64}', item.name)]
-    roots = [(local / 'media/public', False), (local / 'media/private', True)]
-    roots.extend((root, True) for root in cache_roots)
-    moves, destinations, protected = [], {}, set()
-    for root, private in roots:
-        for key, source in files(root):
-            target = path(key)
-            previous = destinations.get(target, target)
-            if previous.exists() and not cmp(source, previous, shallow=False):
-                raise ValueError(f'旧图片与图库有同名冲突，已保留两份：{key}')
-            destinations[target] = source
-            if private:
-                protected.add(key)
-            moves.append((source, target))
-    set_private(protected)
-    for source, target in moves:
-        if target.is_file():
-            source.unlink()  # 已验证内容相同。
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(source, target)
-    # 清理已迁空的旧照片目录，保留本机令牌等非图片数据。
-    for root, _ in roots:
-        if root.resolve() != root:
-            raise ValueError('旧图片目录不能使用符号链接或目录联接')
-        for directory, _, _ in os.walk(root, topdown=False, followlinks=False):
-            directory = Path(directory)
-            if directory.resolve() != directory:
-                raise ValueError('旧图片目录不能使用符号链接或目录联接')
-            if not any(directory.iterdir()):
-                directory.rmdir()
-    if cache.is_dir() and not any(cache.iterdir()):
-        cache.rmdir()
-    return len(moves)

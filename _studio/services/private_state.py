@@ -9,12 +9,6 @@ class PrivateState:
     keys: dict = field(default_factory=dict)
     lease: str | None = None
     media_cookie: str | None = None
-    decoded: dict = field(default_factory=dict)
-    references: dict = field(default_factory=dict)
-    documents: dict = field(default_factory=dict)
-    dirty_documents: set = field(default_factory=set)
-    albums: dict = field(default_factory=dict)
-    media: set = field(default_factory=set)
 
     def active(self):
         return bool(self.keys and self.authorized.get())
@@ -24,7 +18,4 @@ class PrivateState:
 
     def clear(self):
         self.lease = self.media_cookie = None
-        for cache in (self.keys, self.decoded, self.references, self.documents, self.albums):
-            cache.clear()
-        self.media.clear()
-        self.dirty_documents.clear()
+        self.keys.clear()

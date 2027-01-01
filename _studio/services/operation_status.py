@@ -9,9 +9,12 @@ from contextlib import contextmanager
 _current = contextvars.ContextVar('studio_operation', default=None)
 _condition = threading.Condition()
 _operations = {}
+_storage_paused = False
+STORAGE_SYNC = 'storage-sync'
 
 
-def start(identity=None):
+def start(identity=None, *, kind=None):
+    global _storage_paused
     if identity is not None and not re.fullmatch(r'[0-9a-f]{32}', identity):
         raise ValueError('Invalid operation identity')
     identity = identity or secrets.token_hex(16)
@@ -22,7 +25,13 @@ def start(identity=None):
             del _operations[key]
         if _operations.get(identity, {}).get('state') == 'running':
             raise ValueError('Operation identity already used')
+        if kind == STORAGE_SYNC:
+            if any(item['state'] == 'running' and item.get('kind') == STORAGE_SYNC for item in _operations.values()):
+                raise ValueError('存储同步已经在运行')
+            _storage_paused = False
         _operations[identity] = {'state': 'running', 'message': '正在处理', 'done': 0, 'total': 0}
+        if kind is not None:
+            _operations[identity]['kind'] = kind
     return identity
 
 
@@ -42,10 +51,33 @@ def update(message, done=0, total=0, *, identity=None):
             operation.update(message=message, done=done, total=total)
 
 
-def finish(identity, success):
+def finish(identity, success, *, paused=False):
+    global _storage_paused
     with _condition:
-        _operations[identity].update(state='success' if success else 'error', finished_at=time.time())
+        operation = _operations[identity]
+        operation.update(state='success' if success else 'error', finished_at=time.time())
+        if operation.get('kind') == STORAGE_SYNC:
+            _storage_paused = success and paused
         _condition.notify_all()
+
+
+def request_storage_pause():
+    with _condition:
+        for operation in _operations.values():
+            if operation['state'] == 'running' and operation.get('kind') == STORAGE_SYNC:
+                operation['pauseRequested'] = True
+                return True
+        return False
+
+
+def storage_pause_requested():
+    with _condition:
+        return bool(_operations.get(_current.get(), {}).get('pauseRequested'))
+
+
+def storage_paused():
+    with _condition:
+        return _storage_paused
 
 
 def snapshot(identity):
@@ -59,12 +91,19 @@ def active_count():
         return sum(item['state'] == 'running' for item in _operations.values())
 
 
-def running_progress():
+def running_progress(*, kind=None):
     with _condition:
-        running = [item for item in _operations.values() if item['state'] == 'running']
+        running = [item for item in _operations.values()
+                   if item['state'] == 'running' and (kind is None or item.get('kind') == kind)]
+        if kind is not None and not running:
+            return None
         visible = next((item for item in running if item['message'] != '正在处理'), None)
-        source = visible or {'message': '正在等待已开始的操作完成', 'done': 0, 'total': 0}
-        return {key: source[key] for key in ('message', 'done', 'total')}
+        source = visible or (running[0] if kind is not None else
+                             {'message': '正在等待已开始的操作完成', 'done': 0, 'total': 0})
+        progress = {key: source[key] for key in ('message', 'done', 'total')}
+        if kind == STORAGE_SYNC and source.get('pauseRequested'):
+            progress['pauseRequested'] = True
+        return progress
 
 
 def wait_for_idle():

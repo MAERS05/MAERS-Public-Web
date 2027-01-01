@@ -1,0 +1,170 @@
+/* 照片详情的轮播区域、标签换行、正文和操作栏布局。 */
+
+.photo-detail-dialog {
+  --photo-notes-width: calc(272 * var(--viewer-desktop-inline-unit));
+  --photo-detail-gap: calc(28 * var(--viewer-desktop-inline-unit));
+  --photo-action-gap: .75rem;
+  --photo-action-height: calc(var(--spacing) * 11);
+  width: 55.56vw;
+  height: 60.29dvh;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+}
+
+/* Match the visible-controls state even while PhotoSwipe has hidden its controls. */
+body:has(> .maers-photoswipe:not(.maers-photoswipe--closing)) :is(.photo-detail-dialog, .photo-detail-backdrop) {
+  visibility: hidden;
+}
+
+.photo-detail-pager {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.photo-detail-dialog, .photo-detail-pager, .photo-detail-slide, .photo-detail-notes, .photo-detail-tags { touch-action: pan-y pinch-zoom; }
+
+.photo-detail-track { position: relative; height: 100%; container-type: size; }
+
+.photo-detail-slide {
+  --photo-width-limit: calc(100cqw - var(--photo-notes-width) - var(--photo-detail-gap));
+  --photo-fit-height: max(1px, calc(100cqh - var(--photo-action-height) - var(--photo-action-gap)));
+  --photo-tag-space: 0px;
+  --photo-fit-width: min(var(--photo-width-limit), calc(max(1px, var(--photo-fit-height) - var(--photo-tag-space)) * var(--photo-aspect)));
+  --photo-media-width: min(var(--photo-width-limit), max(calc(160 * var(--viewer-inline-unit)), var(--photo-fit-width)));
+  display: grid;
+  grid-template:
+    "media notes" minmax(0, 1fr)
+    "image-actions browse" var(--photo-action-height)
+    / minmax(0, 1fr) var(--photo-notes-width);
+  height: 100%;
+  gap: var(--photo-action-gap) var(--photo-detail-gap);
+}
+
+.photo-detail-slide:has(.photo-detail-tags) { --photo-tag-space: min(calc(56 * var(--viewer-block-unit)), 22cqh); }
+
+.photo-detail-slide[aria-hidden="true"] {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+}
+
+.photo-detail-track[data-detail-swiping] > .photo-detail-slide[aria-hidden="true"] { visibility: visible; }
+
+.photo-detail-media {
+  grid-area: media;
+  place-self: center;
+  width: var(--photo-media-width);
+}
+
+.photo-detail-media:has(.photo-detail-tags) {
+  display: grid;
+  min-height: 0;
+  max-height: 100%;
+  grid-template-rows: minmax(min(calc(var(--photo-fit-width) / var(--photo-aspect)), calc(128 * var(--viewer-block-unit)), 30cqh), 1fr) minmax(0, max-content);
+}
+
+.photo-detail-image {
+  position: relative;
+  width: var(--photo-fit-width);
+  margin-inline: auto;
+  aspect-ratio: var(--photo-aspect);
+}
+
+.photo-detail-media:has(.photo-detail-tags) .photo-detail-image {
+  min-height: 0;
+  max-height: 100%;
+}
+
+.photo-detail-image > :is(img, .gallery-image-error) {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: 10px;
+}
+
+.photo-detail-image > .gallery-image-error {
+  display: flex;
+  min-height: 0;
+}
+
+.photo-detail-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: .375rem;
+  margin-block-start: .5rem;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.photo-detail-actions { display: contents; }
+
+.photo-detail-image-actions {
+  grid-area: image-actions;
+  justify-self: center;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  width: var(--photo-media-width);
+}
+
+.photo-detail-actions > .detail-browse { grid-area: browse; }
+
+.photo-detail-notes {
+  grid-area: notes;
+  min-width: 0;
+  min-height: 0;
+  padding-inline-end: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--input) transparent;
+}
+
+.photo-detail-notes:focus-visible, .photo-detail-tags:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+
+@media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
+  .photo-detail-dialog {
+    --viewer-inline-unit: var(--viewer-mobile-inline-unit);
+    --viewer-block-unit: var(--viewer-mobile-block-unit);
+    --photo-notes-increase: 4dvh;
+    width: calc(100vw - 32 * var(--viewer-mobile-inline-unit));
+    max-width: 100vw;
+    height: 80dvh;
+  }
+  .photo-detail-slide {
+    --photo-width-limit: 94cqw;
+    --photo-preview-space: calc(100cqh - var(--photo-notes-increase));
+    --photo-fit-height: max(1px, min(calc(var(--photo-preview-space) * .62), calc(var(--photo-preview-space) - 144 * var(--viewer-mobile-block-unit))));
+    grid-template: "media" auto "notes" minmax(0, 1fr) "actions" auto / minmax(0, 1fr);
+  }
+  .photo-detail-slide:has(.photo-detail-tags) {
+    --photo-notes-min: 0px;
+    grid-template: "media" minmax(0, max-content) "notes" minmax(var(--photo-notes-min), 1fr) "actions" auto / minmax(0, 1fr);
+  }
+  .photo-detail-slide:has(.photo-detail-tags):has(.photo-detail-notes:not(:empty)) {
+    --photo-notes-min: min(calc(40 * var(--viewer-mobile-block-unit)), 12cqh);
+  }
+  .photo-detail-actions {
+    grid-area: actions;
+    display: flex;
+    flex-wrap: wrap-reverse;
+    align-items: center;
+    gap: 8px;
+  }
+  .photo-detail-image-actions { flex: 1 0 auto; width: auto; }
+  .photo-detail-image-actions > button:last-child { padding-inline: .75rem; }
+  .photo-detail-actions > .detail-browse { gap: 4px; }
+  .photo-detail-actions > .detail-browse > span { min-width: 0; }
+}

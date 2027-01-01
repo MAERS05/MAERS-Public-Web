@@ -1,9 +1,0 @@
-/* 书架：按封面浏览，页面保持稳定。 */
-.folder-grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 24px; }
-.grid-item { padding: 0; min-height: 238px; background: transparent; border: 0; overflow: visible; }
-.grid-item:hover { transform: none; border: 0; background: transparent; }
-.grid-item .item-cover { width: 100%; aspect-ratio: 2 / 3; border-radius: 8px; background: transparent; }
-.grid-item .item-title { font-size: 13px; }
-.grid-item.is-selected { outline: 2px solid var(--accent); outline-offset: 6px; }
-
-.grid-item .item-title { min-height: 3em; }

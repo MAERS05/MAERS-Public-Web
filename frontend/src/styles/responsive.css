@@ -1,0 +1,62 @@
+/* 公共窄屏边距、跨模块布局与移动端覆盖规则。 */
+
+/* 观看端收窄后的公共边距、栏目头部和照片列数。 */
+@media (max-width: 1100px) {
+  .gallery-header, .gallery-main { width: 100%; }
+  .gallery-header { padding-inline: 32px; }
+  .gallery-main { padding-inline: 32px; }
+  .album-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 20px; }
+  .photo-masonry { columns: 3; }
+}
+@media (max-width: 760px) {
+  .gallery-header { padding: 22px; }
+  .gallery-main { padding: 14px 22px 24px; }
+  .viewer-header + .gallery-main { padding-block-start: 8px; }
+  .gallery-wordmark { font-size: 28px; gap: 12px; }
+  .gallery-motto { display: none; }
+  .gallery-intro { align-items: flex-start; flex-direction: column; gap: 20px; padding-top: 12px; padding-bottom: 30px; }
+  .gallery-intro h1 { font-size: 42px; }
+  .gallery-intro:has(> .gallery-totals) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px 8px; }
+  .gallery-intro:has(> .gallery-totals) > div:first-child { display: contents; }
+  .gallery-intro:has(> .gallery-totals) h1 { grid-area: 1 / 1; font-size: clamp(29px, 8.8vw, 42px); }
+  .gallery-intro:has(> .gallery-totals) p { grid-column: 1 / -1; margin: 0; }
+  .gallery-intro > .gallery-totals { grid-area: 1 / 2; justify-self: end; gap: 4px; padding-bottom: 0; font-size: 12px; }
+  .gallery-intro > .gallery-totals svg { width: 14px; height: 14px; }
+  .gallery-toolbar { flex-direction: column; align-items: stretch; gap: 18px; padding-bottom: 27px; }
+  .gallery-section-heading { margin-bottom: 22px; }
+  .music-layout > .music-toolbar:has(.music-toolbar-actions) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 18px 8px; }
+  .music-toolbar-actions { display: contents; }
+  .music-toolbar-actions > .gallery-search { grid-area: 2 / 1 / 3 / -1; }
+  .music-account-trigger { grid-area: 1 / 2; inline-size: 2.75rem; padding-inline: 0; }
+  .music-account-trigger > svg { width: 20px; height: 20px; }
+  .music-account-label { display: none; }
+  .gallery-search { max-width: none; }
+  .album-grid { grid-template-columns: 1fr; gap: 24px; }
+  .album-caption { font-size: 15px; }
+  .admin-album-picker { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  [data-slot="dialog-content"] .admin-dialog-scroll { scrollbar-gutter: auto; scrollbar-width: none; }
+  [data-slot="dialog-content"] .admin-dialog-scroll::-webkit-scrollbar { display: none; }
+  .photo-masonry {
+    /* 用列间距给照片增加宽度，两侧仍与页面内容边线对齐。 */
+    --photo-column-gap: 14px;
+    --photo-growth: calc((100% - var(--photo-column-gap)) * .01);
+    columns: 2;
+    column-gap: max(2px, calc(var(--photo-column-gap) - var(--photo-growth)));
+  }
+  .photo-card { margin-bottom: 23px; }
+  .gallery-filters { width: 100%; justify-content: flex-end; column-gap: 8px; }
+  .gallery-filters > [data-slot="select-trigger"] { padding-inline: 12px; }
+  .gallery-footer { align-items: flex-start; flex-direction: column; gap: 8px; }
+}
+@media (max-width: 463px) {
+  .gallery-view-tabs [data-slot="tabs-trigger"] { padding-inline: 6px; }
+}
+@media (max-width: 420px) {
+  .gallery-wordmark-caption { display: none; }
+  .gallery-toolbar [data-slot="tabs-trigger"] { padding-inline: 12px; }
+  .gallery-toolbar .gallery-view-tabs [data-slot="tabs-trigger"] { padding-inline: 8px; }
+  .gallery-view-tabs [data-slot="tabs-trigger"] > svg { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .album-cover > img, .photo-open img { transition: none; }
+}

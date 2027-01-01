@@ -44,18 +44,42 @@ def process_lock():
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _blocks(source):
+    return iter(lambda: source.read(1024 * 1024), b'')
+
+
+def stream_digest(source):
+    digest = hashlib.sha256()
+    for block in _blocks(source):
+        digest.update(block)
+    return digest.hexdigest()
+
+
 def atomic(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix='.journal-', dir=os.path.dirname(path))
+    """Atomically write bytes or copy a binary stream, returning the stream's size and digest."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    # 临时文件与目标位于同一目录，替换目标时可使用文件系统的原子重命名。
+    fd, temporary = tempfile.mkstemp(prefix='.maers-', suffix='.tmp', dir=directory)
+    result = None
     try:
         with os.fdopen(fd, 'wb') as output:
-            output.write(data)
+            if hasattr(data, 'read'):
+                size, digest = 0, hashlib.sha256()
+                for block in _blocks(data):
+                    output.write(block)
+                    size += len(block)
+                    digest.update(block)
+                result = size, digest.hexdigest()
+            else:
+                output.write(data)
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.remove(temporary)
+    return result
 
 
 class Journal:
@@ -85,14 +109,9 @@ class Journal:
         if os.path.isfile(path):
             filename = hashlib.sha256(relative.encode()).hexdigest() + '.bak'
             backup = os.path.join(self.directory, filename)
-            os.makedirs(self.directory, exist_ok=True)
-            with open(path, 'rb') as source, open(backup, 'wb') as output:
-                shutil.copyfileobj(source, output)
-                output.flush()
-                os.fsync(output.fileno())
-            with open(backup, 'rb') as source:
-                data = source.read()
-            previous = {'blob': filename, 'sha256': hashlib.sha256(data).hexdigest()}
+            with open(path, 'rb') as source:
+                _, digest = atomic(backup, source)
+            previous = {'blob': filename, 'sha256': digest}
         self.data['files'][relative] = previous
         self.save()
 
@@ -102,6 +121,7 @@ class Journal:
 
     def restore_files(self):
         root = os.path.realpath(config.PROJECT_ROOT)
+        # 先校验所有备份内容，再开始恢复，避免发现损坏前已经覆盖一部分文件。
         for backup in self.data['files'].values():
             if backup is None:
                 continue
@@ -109,7 +129,7 @@ class Journal:
             if not isinstance(name, str) or os.path.basename(name) != name:
                 raise ValueError('Invalid recovery blob')
             with open(os.path.join(self.directory, name), 'rb') as source:
-                if hashlib.sha256(source.read()).hexdigest() != backup['sha256']:
+                if stream_digest(source) != backup['sha256']:
                     raise ValueError('Recovery journal checksum mismatch')
         for relative, backup in reversed(list(self.data['files'].items())):
             path = os.path.realpath(os.path.join(root, relative))
@@ -122,7 +142,7 @@ class Journal:
                     os.remove(path)
             else:
                 with open(os.path.join(self.directory, backup['blob']), 'rb') as source:
-                    atomic(path, source.read())
+                    atomic(path, source)
 
     def commit(self):
         if os.path.exists(self.path):

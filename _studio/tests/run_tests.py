@@ -1,28 +1,10 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-MAERS 自动化测试入口 (_studio/tests/run_tests.py)
-
-本文件与各测试套件同位于 _studio/tests/ 包，仅提供：
-  - 命令行运行器（套件汇总、过滤、快速模式）
-  - run_pre_push_check()：供 git_service 推送前调用的只读契约门禁
-
-用法：
-  python -B _studio/tests/run_tests.py              # 全量
-  python -B _studio/tests/run_tests.py --fast       # 仅只读契约与规范守卫套件（与推送前门禁一致）
-  python -B _studio/tests/run_tests.py -k janitor   # 按用例名子串过滤（可多次指定）
-  python -B _studio/tests/run_tests.py -x           # 首个失败即停止
-  python -B _studio/tests/run_tests.py --debt       # 打印代码规范技术债台账
-  python -B _studio/tests/run_tests.py --shrink-baseline  # 修复欠账后收缩基线
-"""
+"""运行 MAERS 的回归测试。"""
 
 import argparse
-import io
 import os
 import sys
 import time
 import unittest
-import subprocess
 from collections import Counter
 
 if hasattr(sys.stdout, 'reconfigure'):
@@ -55,21 +37,6 @@ def _short_error(test_case, tb):
     desc = test_case.shortDescription() or str(test_case)
     lines = [line.strip() for line in tb.strip().splitlines() if line.strip()]
     return f"{desc} -> {lines[-1] if lines else '未知错误'}"
-
-
-def run_pre_push_check(*, preparing=False):
-    """
-    推送前极速门禁：仅运行只读契约套件，不加载后端服务。
-    返回 {'passed': bool, 'total': int, 'errors': list[str]}
-    """
-    # 独立进程避免常驻后台复用之前的源码缓存，确保每次检查当前文件。
-    suite, _ = build_suite(readonly_only=True)
-    env = {**os.environ, 'MAERS_PREPARING_PUBLISH': '1'} if preparing else None
-    result = subprocess.run([sys.executable, '-B', os.path.abspath(__file__), '--fast', '-q'],
-                            capture_output=True, text=True, encoding='utf-8', timeout=120, env=env)
-    return {'passed': result.returncode == 0, 'total': suite.countTestCases(),
-            'errors': [] if result.returncode == 0 else [(result.stderr or result.stdout)[-6000:]]}
-
 
 
 def _count_by_class(suite):
@@ -109,57 +76,13 @@ def _print_summary(classes, totals, result, elapsed):
     print(_LINE + "\n")
 
 
-def _print_debt():
-    """打印棘轮规则当前欠账（文件数 / 违规总量）"""
-    from tests import standards
-    print(f"\n{_LINE}\n  [ TEST ] 📒 代码规范技术债台账（见 {standards.DOC_LINK}）\n{'-' * 72}")
-    debt_ids = {'STD-JS-03', 'STD-JS-04', 'STD-JS-06', 'STD-CSS-01', 'STD-CSS-02'}
-    for rule in standards.HARD_RULES + standards.RATCHET_RULES:
-        if rule.id not in debt_ids:
-            continue
-        current = rule.scan()
-        print(f"  {rule.id:<12}{rule.title:<30}{len(current):>4} 个文件")
-        for path, count in sorted(current.items()):
-            print(f"      {path}: {count}")
-    print(_LINE + "\n")
-
-
-def _print_accessibility_audit():
-    """输出可访问性静态审计，只读检查，不重写页面或主题。"""
-    from tests import standards
-    findings = 0
-    for rule in standards.AUDIT_RULES:
-        current = rule.scan()
-        print(f"{rule.id} {rule.title}")
-        for path, count in sorted(current.items()):
-            print(f"  {path}: {count}")
-            findings += count
-    print(f"共 {findings} 处待审查项；本命令不修改任何文件。")
-    return 1 if findings else 0
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description='MAERS 全量自动化测试')
-    parser.add_argument('--fast', action='store_true', help='仅运行只读套件 (与推送前门禁一致)')
+    parser.add_argument('--fast', action='store_true', help='仅检查本机资料索引')
     parser.add_argument('-k', dest='patterns', action='append', metavar='PATTERN', help='按用例名子串过滤，可多次指定')
     parser.add_argument('-x', '--failfast', action='store_true', help='首个失败即停止')
     parser.add_argument('-q', '--quiet', action='store_true', help='精简输出（不逐项打印用例）')
-    parser.add_argument('--a11y', action='store_true', help='只读输出可访问性静态审计；有待审查项时退出码为 1')
-    parser.add_argument('--debt', action='store_true', help='打印代码规范技术债台账后退出')
-    parser.add_argument('--shrink-baseline', action='store_true', help='按当前代码收缩规范基线（只减不增）后退出')
     args = parser.parse_args(argv)
-
-    if args.a11y:
-        return _print_accessibility_audit()
-    if args.debt:
-        _print_debt()
-        return 0
-    if args.shrink_baseline:
-        from tests import standards
-        print(f"  [ TEST ] ✂️ 规范基线已收缩 {standards.shrink_baseline()} 条")
-        return 0
-
-    print(f"\n{_LINE}\n  [ TEST ] 🧪 启动 MAERS 自动化测试{'（快速模式）' if args.fast else ''}\n{_LINE}")
 
     suite, classes = build_suite(readonly_only=args.fast, patterns=args.patterns)
     totals = _count_by_class(suite)

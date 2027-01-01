@@ -1,2 +1,2 @@
 #!/bin/sh
-exec python -B _studio/tools/check_push.py
+exec python -B _studio/tools/check_media_sync.py --pre-push

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="/pwa/app-icon.svg">
+  <link rel="stylesheet" href="/launch.css">
+  <title>__SITE_NAME__</title>
+</head>
+<body>
+  <p class="admin-opening" role="status">__SITE_NAME__</p>
+  <script nonce="__NONCE__">
+    const key = location.hash.slice(1) || history.state
+    if (location.hash) history.replaceState(key, '', '/')
+    const headers = { 'X-MAERS-Launch': key || '' }
+    const message = document.querySelector('.admin-opening')
+
+    function fail(text) {
+      document.title = '启动未完成'
+      message.textContent = text
+      message.setAttribute('role', 'alert')
+    }
+
+    async function openAdmin() {
+      try {
+        const response = await fetch('/status', { headers, cache: 'no-store', redirect: 'error' })
+        if (!response.ok) throw new Error()
+        const state = await response.json()
+        if (state.url) return location.replace(state.url)
+        fail(state.error)
+      } catch {
+        fail('无法连接本机启动器，请重新运行 Maersy.exe。')
+      }
+    }
+
+    // 延续本机启动器的 P 键暂停同步操作。
+    document.addEventListener('keydown', event => {
+      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.key.toLowerCase() !== 'p') return
+      fetch('/pause', { method: 'POST', headers }).catch(() => {})
+    })
+    openAdmin()
+  </script>
+</body>
+</html>

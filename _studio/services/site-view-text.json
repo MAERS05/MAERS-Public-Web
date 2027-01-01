@@ -1,0 +1,31 @@
+{
+  "album": {
+    "categories": "按喜欢的方式，翻开。",
+    "all": "每一张，都有它的来处。",
+    "favorites": "喜欢的，留在手边。"
+  },
+  "music": {
+    "all": "每一首，都有它的回响。",
+    "favorites": "我的收藏"
+  },
+  "video": {
+    "all": "每一段，都有值得回看的瞬间。",
+    "favorites": "我的收藏"
+  },
+  "videos": {
+    "all": "每一部，都通往另一个世界。",
+    "favorites": "值得再看一遍"
+  },
+  "games": {
+    "all": "每一款，都有值得探索的地方。",
+    "favorites": "收藏"
+  },
+  "literature": {
+    "all": "每一本，都有值得细读的一页。",
+    "favorites": "收藏"
+  },
+  "space": {
+    "all": "每一个，都有再访的理由。",
+    "favorites": "我的收藏"
+  }
+}

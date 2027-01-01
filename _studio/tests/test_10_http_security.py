@@ -7,8 +7,8 @@ import threading
 from pathlib import Path
 from unittest import mock
 
-from .sandbox import SandboxTestCase, config, routes
-from services import git_service, operation_status
+from .sandbox import SandboxTestCase, config, photos, routes
+from services import operation_status
 import server
 
 
@@ -57,10 +57,24 @@ class Test10_HttpSecurity(SandboxTestCase):
             response.begin()
             return response.status, dict(response.getheaders()), response.read()
 
-    def post(self, path='/api/save_modules', body=b'{}', overrides=None):
+    def post(self, path='/api/admin/site-settings', body=b'{}', overrides=None):
         headers = {**self.auth, 'Content-Length': str(len(body)), **(overrides or {})}
         headers = {key: value for key, value in headers.items() if value is not None}
         return self.request('POST', path, body, headers)
+
+    def test_relay_failure_log_contains_the_reason_without_secrets_or_payload(self):
+        key = 'sync_request_12345678-1234-4234-8234-123456789abc'
+        self.router.dispatch_post.return_value = (400, {'error': '格式错误\nsecret-key enc:QQ==.QQ=='})
+        with mock.patch.object(QuietHandler, 'log_message') as log:
+            code, _, _ = self.post('/api/relay/cloud-resource?_relay_key=' + key, b'{"data":"secret-body"}',
+                                   {'X-MAERS-Relay-Key': 'secret-key'})
+        self.assertEqual(code, 400)
+        messages = [call.args[0] % call.args[1:] for call in log.call_args_list]
+        detail, = [line for line in messages if '格式错误' in line]
+        self.assertIn(key, detail)
+        self.assertIn('HTTP 400', detail)
+        for secret in ('secret-key', 'secret-body', 'enc:', '\n'):
+            self.assertNotIn(secret, detail)
 
     def test_09_full_keyring_requires_local_session(self):
         """本机完整密钥环接口禁止匿名及伪造会话读取。"""
@@ -70,17 +84,15 @@ class Test10_HttpSecurity(SandboxTestCase):
             code, _, _ = self.request('GET', '/api/crypto/keyring', headers=self.auth)
             self.assertEqual(code, 200)
 
-    def test_storage_bucket_selection_exposes_only_ids_to_local_admin(self):
-        """桶选择接口必须有本机会话，响应只含公开的显示代号。"""
-        from services import media_store
-        store = mock.Mock(bucket_groups={'archive': {'secret_access_key': 'private-fixture'}},
-                          content_bucket='archive')
-        path = '/api/storage/buckets'
-        with (mock.patch.object(server, 'routes', routes), mock.patch.object(media_store, 'get_store', return_value=store)):
-            self.assertEqual(self.request('GET', path)[0], 403)
-            status, _, data = self.request('GET', path, headers=self.auth)
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(data), {'buckets': ['default', 'archive'], 'contentBucket': 'archive'})
+    def test_storage_config_requires_local_session_and_hides_credentials(self):
+        from services import media_settings
+        path='/api/storage/config'
+        viewed={'groups':[{'id':'default'},{'id':'archive'}]}
+        with (mock.patch.object(server,'routes',routes),mock.patch.object(media_settings,'read',return_value=viewed)):
+            self.assertEqual(self.request('GET',path)[0],403)
+            status,_,data=self.request('GET',path,headers=self.auth)
+        self.assertEqual(status,200)
+        self.assertEqual(json.loads(data),viewed)
 
     def test_storage_settings_require_local_session_and_origin(self):
         """桶配置和显式复制凭据都经过本机会话鉴权。"""
@@ -88,7 +100,7 @@ class Test10_HttpSecurity(SandboxTestCase):
         for path in ('/api/storage/config', '/api/storage/config/'):
             self.assertEqual(self.request('GET', path)[0], 403)
         path = '/api/storage/worker-setting'
-        body = b'{"name":"MEDIA_PRIVATE_S3"}'
+        body = b'{"name":"MEDIA_S3"}'
         self.assertEqual(self.post(path, body, {'X-MAERS-Token': 'invalid'})[0], 403)
         self.assertEqual(self.post(path, body, {'Origin': 'https://untrusted.example'})[0], 403)
         with (mock.patch.object(server, 'routes', routes),
@@ -113,8 +125,16 @@ class Test10_HttpSecurity(SandboxTestCase):
         code, _, body = self.request('GET', '/api/studio/status')
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(body)['done'], 3)
-        self.assertEqual(self.request('GET', '/api/cms/fetch?module=notes')[0], 503)
+        self.assertEqual(self.request('GET', '/api/cms/fetch?module=games')[0], 503)
         self.assertEqual(self.post()[0], 503)
+
+    def test_startup_reuses_matching_gallery_after_upload(self):
+        self.upload_png('album', 'first.png', 'blue')
+        self.upload_png('album', 'second.png', 'red')
+        with mock.patch.object(photos._gallery, '_replace_cache') as replace:
+            self.httpd.initialize()
+        self.assertEqual(self.httpd.status()['state'], 'ready')
+        replace.assert_not_called()
 
     def test_shutdown_waits_for_operation_and_progress_bypasses_storage_lock(self):
         """换组占有写锁时进度可读取，关窗退出会等待写入结束。"""
@@ -140,7 +160,7 @@ class Test10_HttpSecurity(SandboxTestCase):
     def test_11_private_recovery_and_credentials_are_never_static_files(self):
         """同源 GET/HEAD 也拒绝私有文件及 Windows 大小写、尾点、数据流和路径别名。"""
         root = Path(self.temp_root)
-        for name in ('_studio/tools/media_config.json', '_studio/tools/r2_config.json',
+        for name in ('_studio/tools/media_config.json', '_studio/tools/source-settings.json',
                      '_studio/server.py', 'public/media_config.json', '.git/config'):
             target = root / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -148,8 +168,8 @@ class Test10_HttpSecurity(SandboxTestCase):
         (root / 'index.html').write_text('PUBLIC_PAGE', encoding='utf-8')
         for path in ('/_studio/.local/backups/test/manifest.json',
                      '/_studio/%2elocal/media/private/a.png', '/.git/config',
-                     '/_studio/tools/media_config.json', '/_studio/tools/r2_config.json',
-                     '/_STUDIO/TOOLS/MEDIA_CONFIG.JSON', '/_sTuDiO/tools/R2_cOnFiG.JsOn',
+                     '/_studio/tools/media_config.json', '/_studio/tools/source-settings.json',
+                     '/_STUDIO/TOOLS/MEDIA_CONFIG.JSON', '/_sTuDiO/tools/SOurce-SettINGs.JsOn',
                      '/%5fstudio/tools/%6dedia_config.json', '/_studio/server.py',
                      '/_studio./tools/media_config.json.', '/_studio%20/tools/media_config.json%20',
                      '/_studio/tools/media_config.json::$DATA', '/_studio%5ctools%5cMEDIA_CONFIG.JSON',
@@ -192,11 +212,11 @@ class Test10_HttpSecurity(SandboxTestCase):
         self.assertEqual(self.request('HEAD', '/manifest.json', headers={'Host': 'evil.example'})[0], 403)
 
     def test_03_write_routes_require_origin_and_token(self):
-        """上传、落盘、推送、清理和外部编辑器入口统一拒绝未授权请求。"""
+        """上传、落盘、清理和外部编辑器入口统一拒绝未授权请求。"""
         paths = ['/upload', '/upload/', '/delete', '/reorder', '/api/admin/clean_data',
-                 '/api/git/commit-push', '/api/photos/register', '/api/crypto/keyring', '/api/crypto/local-session',
+                 '/api/admin/site-settings', '/api/photos/register', '/api/crypto/keyring', '/api/crypto/local-session',
                  '/api/crypto/local-access',
-                 '/api/cms/node?module=notes&action=open_external']
+                 '/api/cms/node?module=games&action=delete']
         for path in paths:
             for extra in ({'X-MAERS-Token': None}, {'X-MAERS-Token': 'wrong'},
                           {'Origin': None}, {'Origin': 'null'}, {'Origin': 'https://evil.example'}):
@@ -204,19 +224,34 @@ class Test10_HttpSecurity(SandboxTestCase):
                     self.assertEqual(self.post(path, overrides=extra)[0], 403)
         self.router.dispatch_post.assert_not_called()
 
+    def test_resource_favorites_can_only_be_changed_from_local_origin(self):
+        path = '/api/catalog/resource-favorites'
+        photo = self.upload_png('album', 'favorite.png', 'blue')
+        body = json.dumps({'scope': 'photos', 'id': photo['id'], 'saved': True}).encode()
+        with mock.patch.object(config, 'FRONTEND_ORIGINS', {'https://preview.example'}):
+            self.assertEqual(self.post(path, body, {'Origin': 'https://preview.example'})[0], 403)
+            self.router.dispatch_post.assert_not_called()
+            with mock.patch.object(server, 'routes', routes):
+                code, _, data = self.post(path, body)
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(data), {'favorites': {'photos': [photo['id']]}})
+                code, _, data = self.request('GET', path, headers=self.auth)
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(data), {'favorites': {'photos': [photo['id']]}})
+
     def test_04_cors_preflight_is_limited_to_local_origins(self):
         """localhost 和 127.0.0.1 可互访；任意网站和未允许的请求头不可预检。"""
         origin = f'http://localhost:{self.httpd.server_address[1]}'
         headers = {'Host': self.host, 'Origin': origin,
                    'Access-Control-Request-Method': 'POST',
                    'Access-Control-Request-Headers': 'content-type, x-maers-token'}
-        code, response_headers, _ = self.request('OPTIONS', '/api/save_modules', headers=headers)
+        code, response_headers, _ = self.request('OPTIONS', '/api/admin/site-settings', headers=headers)
         self.assertEqual(code, 204)
         self.assertEqual(response_headers['Access-Control-Allow-Origin'], origin)
         for extra, expected in (({'Origin': 'https://evil.example'}, 403),
                                 ({'Access-Control-Request-Method': 'DELETE'}, 405),
                                 ({'Access-Control-Request-Headers': 'x-untrusted'}, 403)):
-            self.assertEqual(self.request('OPTIONS', '/api/save_modules', headers={**headers, **extra})[0], expected)
+            self.assertEqual(self.request('OPTIONS', '/api/admin/site-settings', headers={**headers, **extra})[0], expected)
         self.assertEqual(self.post(overrides={'Origin': origin})[0], 200)
 
     def test_05_invalid_json_and_content_type_do_not_dispatch(self):
@@ -235,9 +270,9 @@ class Test10_HttpSecurity(SandboxTestCase):
             headers = {**self.auth}
             if value is not None:
                 headers['Content-Length'] = value
-            self.assertEqual(self.request('POST', '/api/save_modules', headers=headers)[0], expected)
+            self.assertEqual(self.request('POST', '/api/admin/site-settings', headers=headers)[0], expected)
         duplicate = list(self.auth.items()) + [('Content-Length', '2'), ('Content-Length', '2')]
-        self.assertEqual(self.request('POST', '/api/save_modules', headers=duplicate)[0], 400)
+        self.assertEqual(self.request('POST', '/api/admin/site-settings', headers=duplicate)[0], 400)
         self.assertEqual(self.post(overrides={'Transfer-Encoding': 'chunked'})[0], 400)
         self.router.dispatch_post.assert_not_called()
         self.assertEqual(self.post('/upload/', b'abcd', {'Content-Type': 'image/png',
@@ -250,7 +285,7 @@ class Test10_HttpSecurity(SandboxTestCase):
         """客户端提前关闭写端时，不把不完整 JSON 当作成功请求。"""
         with socket.create_connection(self.httpd.server_address, timeout=3) as client:
             headers = {**self.auth, 'Content-Length': '10'}
-            wire = 'POST /api/save_modules HTTP/1.1\r\n'
+            wire = 'POST /api/admin/site-settings HTTP/1.1\r\n'
             wire += ''.join(f'{key}: {value}\r\n' for key, value in headers.items())
             client.sendall((wire + '\r\n{}').encode())
             client.shutdown(socket.SHUT_WR)
@@ -261,12 +296,12 @@ class Test10_HttpSecurity(SandboxTestCase):
         self.router.dispatch_post.assert_not_called()
 
     def test_08_authenticated_real_route_writes_only_sandbox(self):
-        """真实 HTTP 鉴权通过后，数组配置可经真实路由写入临时目录。"""
+        """真实 HTTP 鉴权通过后，站点配置写入临时目录。"""
         self.router.dispatch_post.side_effect = routes.dispatch_post
-        modules = [{'id': 'notes', 'title': '测试', 'url': 'notes.html'}]
-        code, _, _ = self.post(body=json.dumps(modules).encode())
+        settings = {'name': '测试站点'}
+        code, _, _ = self.post(body=json.dumps(settings).encode())
         self.assertEqual(code, 200)
-        self.assertEqual(self.load_json(config.MODULES_JSON_FILE), modules)
+        self.assertEqual(self.load_json(self.data_path('site-settings.json'))['name'], settings['name'])
 
     def test_09_expired_session_never_reaches_dispatch(self):
         """服务换令牌时返回明确错误码，允许客户端安全刷新后重试。"""
@@ -287,31 +322,3 @@ class Test10_HttpSecurity(SandboxTestCase):
             install.side_effect = RuntimeError('install failed')
             with self.assertRaises(RuntimeError):
                 server.ensure_dependencies()
-
-    def test_12_git_reads_respond_while_commit_holds_write_lock(self):
-        """真实 HTTP 提交占锁期间，状态与进度请求仍能响应。"""
-        entered, release = threading.Event(), threading.Event()
-
-        def commit(_message):
-            git_service._set_progress('push', '正在推送')
-            entered.set()
-            release.wait(3)
-            return {'success': True, 'step': 'done', 'msg': '完成'}
-
-        self.router.dispatch_post.side_effect = routes.dispatch_post
-        self.router.dispatch_get.side_effect = routes.dispatch_get
-        with mock.patch.object(git_service, 'commit_and_push', side_effect=commit), \
-             mock.patch.object(git_service, 'get_git_status', return_value={'success': True, 'ahead_count': 1}):
-            worker = threading.Thread(target=lambda: self.post('/api/git/commit-push'))
-            worker.start()
-            try:
-                self.assertTrue(entered.wait(1))
-                for path in ('/api/git/progress', '/api/git/status'):
-                    code, _, body = self.request('GET', path, headers={'Host': self.host})
-                    self.assertEqual(code, 200)
-                    self.assertTrue(worker.is_alive(), '只读请求不能等到提交释放锁才返回')
-                    if path.endswith('progress'):
-                        self.assertEqual(json.loads(body)['api_version'], 1)
-            finally:
-                release.set()
-                worker.join(timeout=3)

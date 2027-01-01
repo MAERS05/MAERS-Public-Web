@@ -1,20 +1,19 @@
 """共享存储边界：串行读改写、原子替换与多文件操作的异常回滚。"""
 
-from typing import Callable, ParamSpec, TypeVar, Iterator
-from .contracts import JsonValue
-
-P = ParamSpec("P")
-R = TypeVar("R")
-
 import functools
+import hashlib
 import json
 import os
-import tempfile
 import threading
-import hashlib
-import config
-from . import storage_journal, operation_status
 from contextlib import contextmanager
+from typing import Callable, Iterator, ParamSpec, TypeVar
+
+import config
+from . import operation_status, storage_journal
+from .contracts import JsonValue
+
+P = ParamSpec('P')
+R = TypeVar('R')
 
 LOCK = threading.RLock()
 _state = threading.local()
@@ -24,7 +23,10 @@ def _recover_if_needed():
     if getattr(_state, 'undo', None) is None and not getattr(_state, 'recovering', False):
         _state.recovering = True
         try:
-            storage_journal.recover(progress=lambda done, total, message: operation_status.update(message, done, total))
+            def report_recovery(done, total, message):
+                if total:
+                    operation_status.update(message, done, total)
+            storage_journal.recover(progress=report_recovery)
         finally:
             _state.recovering = False
 
@@ -39,20 +41,6 @@ def serialized(function: Callable[P, R]) -> Callable[P, R]:
     return wrapped
 
 
-def _replace(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix='.maers-', suffix='.tmp', dir=os.path.dirname(path))
-    try:
-        with os.fdopen(fd, 'wb') as output:
-            output.write(data)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.remove(temporary)
-
-
 def _remember(path):
     undo = getattr(_state, 'undo', None)
     if undo is not None and path not in undo:
@@ -63,19 +51,29 @@ def _remember(path):
 def write_bytes(path: str, data: bytes) -> None:
     path = os.path.abspath(path)
     _remember(path)
-    _replace(path, data)
+    storage_journal.atomic(path, data)
+
+
+def copy_file(path, source):
+    """Copy a file through the transaction without loading it into memory."""
+    path = os.path.abspath(path)
+    _remember(path)
+    with open(source, 'rb') as data:
+        return storage_journal.atomic(path, data)
+
+
+def install_file(path, staged):
+    """Install a file already staged on the same volume."""
+    path = os.path.abspath(path)
+    _remember(path)
+    os.replace(staged, path)
 
 
 def write_text(path: str, text: str) -> None:
-    from . import private_session
-    if private_session.write_document(path, text):
-        return
     write_bytes(path, text.encode('utf-8'))
 
 
 def write_json(path: str, data: JsonValue) -> None:
-    from . import private_session
-    data = private_session.prepare(path, data)
     write_text(path, json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + '\n')
 
 
@@ -139,7 +137,7 @@ def run_once(source, key, payload, operation):
             if previous['fingerprint'] != fingerprint:
                 return 409, {'error': 'Relay key already used for another operation'}
             return previous['code'], previous['result']
-        code, result = operation()
+        code, result = operation(receipts)
         if 200 <= code < 300:
             receipts[identity] = {'fingerprint': fingerprint, 'code': code, 'result': result}
             write_json(path, receipts)
@@ -151,6 +149,7 @@ def transaction() -> Iterator[None]:
     """旧文件先持久化再变更真源；异常立即回滚，进程中断由启动恢复处理。"""
     with LOCK:
         if getattr(_state, 'undo', None) is not None:
+            # 内层操作沿用外层日志和提交回调，整次编辑只提交一次。
             yield
             return
         _recover_if_needed()

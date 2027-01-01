@@ -1,0 +1,168 @@
+/* 主题变量、字体和基础样式。 */
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  /* One CSS pixel at the desktop and mobile reference viewports. */
+  --viewer-desktop-inline-unit: calc(100vw / 1699);
+  --viewer-desktop-block-unit: calc(100dvh / 982);
+  --viewer-mobile-inline-unit: calc(100vw / 360);
+  --viewer-mobile-block-unit: calc(100dvh / 760);
+  --viewer-inline-unit: var(--viewer-desktop-inline-unit);
+  --viewer-block-unit: var(--viewer-desktop-block-unit);
+  color-scheme: light;
+  --background: #f8f5ef;
+  --foreground: #4b3038;
+  --card: #fcfaf6;
+  --card-foreground: var(--foreground);
+  --popover: #fcfaf6;
+  --popover-foreground: var(--foreground);
+  --primary: #5b3543;
+  --primary-foreground: #fffaf4;
+  --secondary: #eee4dc;
+  --secondary-foreground: var(--foreground);
+  --muted: #eee6df;
+  --muted-foreground: #79656b;
+  --accent: #e9dbd2;
+  --accent-foreground: var(--foreground);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: #ded1c9;
+  --input: #9b7f85;
+  --ring: var(--foreground);
+  --radius: 1rem;
+  --font-album: "Noto Sans SC", var(--font-sans);
+  --image-mat: #34242c;
+  --image-mat-foreground: #faf5ec;
+  --chart-1: oklch(0.87 0 0);
+  --chart-2: oklch(0.556 0 0);
+  --chart-3: oklch(0.439 0 0);
+  --chart-4: oklch(0.371 0 0);
+  --chart-5: oklch(0.269 0 0);
+  --sidebar: var(--card);
+  --sidebar-foreground: var(--foreground);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-accent: var(--accent);
+  --sidebar-accent-foreground: var(--accent-foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+}
+
+@media (max-width: 760px) {
+  :root {
+    --viewer-inline-unit: var(--viewer-mobile-inline-unit);
+    --viewer-block-unit: var(--viewer-mobile-block-unit);
+  }
+}
+
+@theme inline {
+  --font-heading: "Noto Serif SC", Georgia, "Songti SC", serif;
+  --font-sans: 'Geist Variable', system-ui, "Microsoft YaHei", sans-serif;
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-foreground: var(--foreground);
+  --color-background: var(--background);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+:root[data-theme="white"] {
+  --background: #fefefe;
+  --foreground: #171717;
+  --card: #ffffff;
+  --popover: var(--card);
+  --primary: var(--foreground);
+  --primary-foreground: var(--card);
+  --secondary: #f6f6f6;
+  --muted: #f2f2f2;
+  --muted-foreground: #4d4d4d;
+  --accent: #e6e6e6;
+  --destructive: #b4232b;
+  --border: #e5e5e5;
+  --input: #8b8b8b;
+  --image-mat: #303030;
+  --image-mat-foreground: #f4f4f4;
+}
+
+:root.dark {
+  color-scheme: dark;
+  --background: #010101;
+  --foreground: #ededed;
+  --card: #0a0a0a;
+  --popover: #202020;
+  --primary: var(--foreground);
+  --primary-foreground: var(--card);
+  --secondary: #111111;
+  --muted: #1a1a1a;
+  --muted-foreground: #a1a1a1;
+  --accent: #292929;
+  --destructive: #ff9b9e;
+  --border: #2e2e2e;
+  --input: #646464;
+  --ring: #a3a3a3;
+  --image-mat: var(--card);
+  --image-mat-foreground: var(--foreground);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html {
+    @apply font-sans;
+    font-size: 16px;
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html, body, #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+  }
+
+  ::selection {
+    background: var(--muted);
+    color: var(--foreground);
+  }
+}

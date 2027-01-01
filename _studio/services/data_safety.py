@@ -8,9 +8,14 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import config
-from . import storage, storage_journal, cms_store, local_media, media_store
+from . import storage, storage_journal, cms_store, local_media, media_store, photo_paths
+
+
+_AUDIO_VIDEO_DIRS = ('audios', 'videos')
 
 
 def _id(value):
@@ -63,74 +68,79 @@ def _target(relative):
     if not isinstance(relative, str) or relative.startswith(('/', '\\')) or '\\' in relative:
         raise ValueError('Invalid recovery path')
     parts = relative.split('/')
-    private_media = (len(parts) == 8 and parts[:3] == ['_studio', '.local', 'private-media'] and
-                     re.fullmatch(r'[a-f0-9]{64}', parts[3]))
-    if private_media:
-        media_store._key('/'.join(parts[4:]))
     local_state = ('_studio/.local/crypto-keyring.json', '_studio/.local/media-outbox.json',
                    f'_studio/.local/{local_media.PRIVATE_KEYS_FILE}')
-    if '..' in parts or ':' in relative or not parts or (parts[0] not in ('data', 'photos', 'markdown')
-            and relative not in local_state and not private_media):
+    if '..' in parts or ':' in relative or not parts or (parts[0] not in ('data', 'photos', *_AUDIO_VIDEO_DIRS)
+            and relative not in local_state):
         raise ValueError('Invalid recovery path')
     path = os.path.join(config.PROJECT_ROOT, *parts)
     _relative(path)
+    if parts[0] in _AUDIO_VIDEO_DIRS:
+        if len(parts) < 2 or any(part.startswith('.') for part in parts):
+            raise ValueError('Invalid local media recovery path')
+        for part in parts:
+            photo_paths.media_component(part)
+        expected = Path(config.PROJECT_ROOT).resolve().joinpath(*parts)
+        if expected.resolve() != expected:
+            raise ValueError('Invalid local media recovery path')
     return path
 
 
 def preflight_cleanup():
-    from . import cms, photos, validation
-    for module in cms.JS_SYNC_MAP:
-        tree = cms_store.load(os.path.join(config.DATA_DIR, f'{module}-tree.json'))
-        for node in cms_store.walk(tree['root']):
-            content = str(node.get('content') or '')
-            if not node.get('_enc') and content.endswith('.md'):
-                path = cms.cms_nodes._md_path(cms.get_context(), content)
-                if not os.path.isfile(path):
-                    raise FileNotFoundError('Referenced markdown is missing; cleanup stopped')
-    for path, expected in ((photos.GALLERY_JSON_FILE, dict), (config.ALBUM_CONFIG_JSON, list),
-                           (config.MUSIC_DATA, list), (config.SPACE_DATA, dict)):
+    from . import photos, space
+    for module in config.CMS_MODULES:
+        cms_store.load(os.path.join(config.DATA_DIR, f'{module}-tree.json'))
+    for path, expected in ((photos.GALLERY_JSON_FILE, dict), (config.MUSIC_DATA, list), (config.SPACE_DATA, dict)):
         with open(path, encoding='utf-8') as source:
             value = json.load(source)
         if not isinstance(value, expected):
             raise ValueError('Invalid source; cleanup stopped')
         if path == config.SPACE_DATA:
-            validation.tree(value)
+            space._validate_tree(value)
 
 
-def quarantine(path, batch):
+def quarantine(path, batch, *, source='cleanup'):
     relative = _relative(path)
     _target(relative)
     directory = _directory('trash', batch)
     manifest = os.path.join(directory, 'manifest.json')
     entries = []
     if os.path.isfile(manifest):
-        with open(manifest, encoding='utf-8') as source:
-            entries = json.load(source)['files']
-    with open(path, 'rb') as source:
-        data = source.read()
+        with open(manifest, encoding='utf-8') as previous_manifest:
+            entries = json.load(previous_manifest)['files']
     name = hashlib.sha256(relative.encode()).hexdigest()
-    storage.write_bytes(os.path.join(directory, name), data)
-    entries.append({'path': relative, 'blob': name, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
-    storage.write_json(manifest, {'v': 1, 'created': time.time(), 'files': entries})
+    size, digest = storage.copy_file(os.path.join(directory, name), path)
+    entries.append({'path': relative, 'blob': name, 'size': size, 'sha256': digest})
+    storage.write_json(manifest, {'v': 1, 'created': time.time(), 'source': source, 'files': entries})
     storage.remove(path)
 
 
-def _read_verified(directory):
+def _read_manifest(directory):
     with open(os.path.join(directory, 'manifest.json'), encoding='utf-8') as source:
         manifest = json.load(source)
     if manifest.get('v') != 1 or not isinstance(manifest.get('files'), list):
         raise ValueError('Invalid recovery manifest')
-    for item in manifest['files']:
-        blob = item['blob']
-        if not isinstance(blob, str) or not re.fullmatch(r'[0-9a-f]{64}', blob):
-            raise ValueError('Invalid backup blob')
-        path = os.path.realpath(os.path.join(directory, blob))
-        if os.path.commonpath([os.path.realpath(directory), path]) != os.path.realpath(directory):
-            raise ValueError('Backup blob escapes directory')
-        with open(path, 'rb') as source:
-            data = source.read()
-        if len(data) != item['size'] or hashlib.sha256(data).hexdigest() != item['sha256']:
+    return manifest
+
+
+def _verified_blob(directory, item):
+    blob = item['blob']
+    if not isinstance(blob, str) or not re.fullmatch(r'[0-9a-f]{64}', blob):
+        raise ValueError('Invalid backup blob')
+    path = os.path.realpath(os.path.join(directory, blob))
+    root = os.path.realpath(directory)
+    if os.path.commonpath([root, path]) != root:
+        raise ValueError('Backup blob escapes directory')
+    with open(path, 'rb') as source:
+        if os.fstat(source.fileno()).st_size != item['size'] or storage_journal.stream_digest(source) != item['sha256']:
             raise ValueError('Backup checksum mismatch')
+    return path
+
+
+def _read_verified(directory):
+    manifest = _read_manifest(directory)
+    for item in manifest['files']:
+        _verified_blob(directory, item)
     return manifest
 
 
@@ -143,9 +153,104 @@ def restore_trash(batch):
         if os.path.exists(_target(item['path'])):
             raise ValueError('Restore target already exists; choose another location before restoring')
     for item in manifest['files']:
-        with open(os.path.join(directory, item['blob']), 'rb') as source:
-            storage.write_bytes(_target(item['path']), source.read())
+        storage.copy_file(_target(item['path']), os.path.join(directory, item['blob']))
     return {'status': 'success', 'restored': len(manifest['files'])}
+
+
+def _check_trash_path(path):
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError('回收区内不能使用符号链接或目录联接。')
+
+
+def _trash_root():
+    directory = Path(storage_journal.local_root()).absolute() / 'trash'
+    _check_trash_path(directory)
+    return directory
+
+
+@storage.transactional
+def restore_cleaned_images():
+    """恢复所有批次的图片。同路径保留最新回收副本，跳过已有文件。"""
+    trash = _trash_root()
+    batches = []
+    if trash.is_dir():
+        for directory in trash.iterdir():
+            if not re.fullmatch(r'[0-9a-f]{32}', directory.name):
+                continue
+            manifest_path = directory / 'manifest.json'
+            _check_trash_path(manifest_path)
+            if not manifest_path.is_file():
+                continue
+            manifest = _read_manifest(directory)
+            if manifest.get('source') == 'backup_restore' or any(
+                    not item['path'].startswith(('photos/', 'markdown/')) for item in manifest['files']):
+                continue
+            batches.append((directory, manifest))
+
+    protected = local_media.private_keys()
+    restored = skipped = 0
+    seen = set()
+    prefixes = ('photos/images/', 'photos/thumbnails/', 'photos/previews/')
+    for directory, manifest in sorted(batches, key=lambda batch: (batch[1]['created'], batch[0].name), reverse=True):
+        for item in manifest['files']:
+            key = item['path']
+            if not key.startswith(prefixes) or Path(key).suffix.lower() not in photo_paths.IMAGE_EXTENSIONS:
+                continue
+            identity = os.path.normcase(key)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            target = Path(_target(key))
+            if local_media.is_private(key, protected) or target.resolve() != target or os.path.lexists(target):
+                skipped += 1
+                continue
+            storage.copy_file(target, _verified_blob(directory, item))
+            restored += 1
+    return {'restored': restored, 'skipped': skipped}
+
+
+@storage.serialized
+def empty_trash():
+    """永久清空回收区。先移除清单，避免中断后留下指向缺失文件的恢复记录。"""
+    trash = _trash_root()
+    files, folders = [], []
+    if trash.exists() and not trash.is_dir():
+        raise ValueError('回收区路径不是目录。')
+    for directory, names, filenames in os.walk(trash):
+        parent = Path(directory)
+        for name in names:
+            path = parent / name
+            _check_trash_path(path)
+            folders.append(path)
+        for name in filenames:
+            path = parent / name
+            _check_trash_path(path)
+            files.append(path)
+    existing = set(files)
+    images = {path for path in existing if path.suffix.lower() in photo_paths.IMAGE_EXTENSIONS}
+    for path in files:
+        if path.name != 'manifest.json':
+            continue
+        try:
+            manifest = _read_manifest(path.parent)
+        except (OSError, ValueError, AttributeError):
+            continue
+        for item in manifest['files']:
+            if not isinstance(item, dict):
+                continue
+            original, blob = item.get('path'), item.get('blob')
+            if (isinstance(original, str) and Path(original).suffix.lower() in photo_paths.IMAGE_EXTENSIONS
+                    and isinstance(blob, str) and re.fullmatch(r'[0-9a-f]{64}', blob)):
+                image = path.parent / blob
+                if image in existing:
+                    images.add(image)
+    for path in sorted(files, key=lambda file: file.name != 'manifest.json'):
+        path.unlink(missing_ok=True)
+    for path in reversed(folders):
+        path.rmdir()
+    if trash.is_dir() and any(trash.iterdir()):
+        raise OSError('回收区仍有文件。')
+    return {'status': 'success', 'deleted_files_count': len(images)}
 
 
 def _local_files():
@@ -154,7 +259,11 @@ def _local_files():
     for path in (local_keyring_file(), *state):
         if os.path.isfile(path):
             yield path
-    for directory in (config.DATA_DIR, config.MARKDOWN_ROOT, config.PHOTOS_ROOT, os.path.join(storage_journal.local_root(), 'private-media')):
+    directories = [config.DATA_DIR, config.PHOTOS_ROOT,
+                   *(os.path.join(config.PROJECT_ROOT, name) for name in _AUDIO_VIDEO_DIRS)]
+    for directory in directories:
+        if not _backup_directory(directory):
+            continue
         for root, dirs, files in os.walk(directory, followlinks=False):
             dirs[:] = [name for name in dirs if _backup_directory(os.path.join(root, name))]
             for name in files:
@@ -180,8 +289,9 @@ def _check_remote_target(scope, key):
         if scope != 'private':
             raise ValueError('Private policies cannot belong to the public scope')
         media_store.MediaStore._policy_key(key)
-    elif key.startswith('markdown/'):
-        media_store.MediaStore.content_key(key)
+    elif key.startswith('av/'):
+        from .av_storage import validate_storage_key
+        validate_storage_key(scope, key)
     else:
         media_store._key(key)
 
@@ -189,58 +299,66 @@ def _check_remote_target(scope, key):
 _BACKUP_HEADERS = ('ContentType', 'CacheControl', 'ContentEncoding')
 
 
-def _backup_scope(manifest):
-    scope = manifest.get('scope')
-    if scope is None:
-        if manifest.get('remote') is False:
-            return 'local'
-        if manifest.get('remote') is True:
-            return 'legacy'
-    return scope
-
-
-def _verify_backup_dir(directory, *, legacy_journal=False):
-    """核验指定目录内备份清单的范围、每个文件的校验和及目标路径。"""
+def _verify_backup_dir(directory):
+    """校验当前备份格式、目标范围及文件摘要。"""
     manifest = _read_verified(directory)
-    scope = _backup_scope(manifest)
-    if scope == 'legacy' and not legacy_journal:
-        raise ValueError('旧合并备份需使用创建它的版本恢复')
-    if scope not in ('local', 'cloud', 'legacy'):
-        raise ValueError('备份范围无效')
-    if scope == 'cloud' and not isinstance(manifest.get('buckets'), dict):
-        raise ValueError('云端备份缺少桶归属信息')
+    scope = manifest.get('scope')
+    if scope not in ('local', 'cloud') or manifest.get('includesAudioVideo') is not True:
+        raise ValueError('备份清单格式无效')
+    if scope == 'cloud':
+        if not isinstance(manifest.get('buckets'), dict):
+            raise ValueError('云端备份缺少桶归属信息')
+        bindings = manifest.get('audioVideoBindings')
+        if not isinstance(bindings, dict) or any(
+                not isinstance(value, dict) or not isinstance(value.get('name'), str)
+                or not re.fullmatch(r'[a-f0-9]{64}', str(value.get('wrappedHash')))
+                for value in bindings.values()):
+            raise ValueError('云端备份的音视频归属记录无效')
     for item in manifest['files']:
         if scope == 'cloud':
             _check_remote_target(item.get('scope'), item['path'])
             if item.get('bucketId') not in manifest['buckets']:
                 raise ValueError('云端备份包含未知的桶')
-            headers = item.get('headers', {})
+            headers = item.get('headers')
             if not isinstance(headers, dict) or any(
                     name not in _BACKUP_HEADERS or not isinstance(value, str) for name, value in headers.items()):
                 raise ValueError('云端备份的对象头无效')
-        elif scope == 'legacy' and item.get('scope'):
-            _check_remote_target(item['scope'], item['path'])
         else:
             if item.get('scope') is not None:
                 raise ValueError('本机备份不能包含云端对象')
             _target(item['path'])
-    return {**manifest, 'scope': scope}
+    return manifest
 
 
-def _backup_manifest(identity, *, legacy_journal=False):
-    """恢复前先核验范围、每个文件的校验和及目标路径。"""
+def _backup_manifest(identity):
     directory = _directory('backups', identity)
-    return directory, _verify_backup_dir(directory, legacy_journal=legacy_journal)
+    return directory, _verify_backup_dir(directory)
 
 
 def _bucket_targets(store):
     return {bucket_id: store.bucket_target(bucket_id) for bucket_id in (media_store.DEFAULT_BUCKET, *store.bucket_groups)}
 
 
+def _restore_bucket_targets(store, expected):
+    if store.client is None:
+        raise ValueError('请恢复备份时的云端桶配置后再继续')
+    actual = _bucket_targets(store)
+    if actual != expected:
+        raise ValueError('请恢复备份时的云端桶配置后再继续')
+    return actual
+
+
 def _cloud_keys(store, buckets):
-    for bucket_id in buckets:
+    seen = set()
+    order = dict.fromkeys([*(bucket_id for bucket_id in store.bucket_routes if bucket_id in buckets), *buckets])
+    for bucket_id in order:
         for scope in ('public', 'private'):
-            prefixes = ('photos/', 'markdown/', '_maers/') if scope == 'private' else ('photos/', 'markdown/')
+            location = (scope, store.bucket_location(scope, bucket_id))
+            if location in seen:
+                continue
+            seen.add(location)
+            scoped_prefixes = ('av/encrypted/', '_maers/') if scope == 'private' else ('av/public/',)
+            prefixes = ('photos/', *scoped_prefixes)
             for prefix in prefixes:
                 for key in store._list_keys(scope, prefix, bucket_id=bucket_id):
                     if prefix == '_maers/':
@@ -248,71 +366,79 @@ def _cloud_keys(store, buckets):
                             store._policy_key(key)
                         except ValueError:
                             continue
-                    if prefix == 'markdown/' and not key.endswith('.md'):
-                        continue
                     _check_remote_target(scope, key)
                     yield bucket_id, scope, key
 
 
+@contextmanager
 def _read_cloud_object(store, bucket_id, scope, key):
     response = store._object_request('get_object', scope, key, bucket_id=bucket_id)
     stream = response['Body']
     try:
-        return stream.read(), {name: response[name] for name in _BACKUP_HEADERS if response.get(name)}
+        yield stream, {name: response[name] for name in _BACKUP_HEADERS if response.get(name)}
     finally:
         stream.close()
 
 
 def _restore_entry(directory, item, store):
-    with open(os.path.join(directory, item['blob']), 'rb') as source:
-        data = source.read()
+    blob = os.path.join(directory, item['blob'])
     scope, key = item.get('scope'), item['path']
     if scope is None:
-        storage.write_bytes(_target(key), data)
-    elif 'bucketId' in item:
-        bucket_id = item['bucketId']
-        store._object_request('put_object', scope, key, bucket_id=bucket_id, Body=data, **item.get('headers', {}))
-        actual, _ = _read_cloud_object(store, bucket_id, scope, key)
-        if hashlib.sha256(actual).hexdigest() != item['sha256']:
-            raise ValueError('云端恢复校验失败')
-    elif key.startswith('_maers/'):
-        store.write_policy(key, data)
-    elif key.startswith('markdown/'):
-        store.write_content(key, data, scope=scope)
+        storage.copy_file(_target(key), blob)
+        return
+    bucket_id = item['bucketId']
+    headers = item['headers']
+    if key.startswith('av/'):
+        target = store._group(bucket_id)
+        target._client_for(scope).upload_file(blob, target._bucket(scope), target._remote_prefix(scope) + key,
+                                              ExtraArgs=headers)
     else:
-        store.write(scope, key, data)
+        with open(blob, 'rb') as source:
+            store._object_request('put_object', scope, key, bucket_id=bucket_id, Body=source, **headers)
+    with _read_cloud_object(store, bucket_id, scope, key) as (actual, _):
+        if storage_journal.stream_digest(actual) != item['sha256']:
+            raise ValueError('云端恢复校验失败')
+
+
+def _create_backup(scope, *, store=None):
+    """保存独立的本机或云端快照，全部内容写入后才写清单。"""
+    if scope not in ('local', 'cloud'):
+        raise ValueError('请选择本机备份或云端备份')
+    identity = uuid.uuid4().hex
+    root = backups_root()
+    os.makedirs(root, exist_ok=True)
+    entries = []
+    with TemporaryDirectory(prefix='.backup-', dir=root) as directory:
+        def add(path, data, **placement):
+            name = hashlib.sha256(f"{placement.get('bucketId')}|{placement.get('scope')}|{path}".encode()).hexdigest()
+            size, digest = storage_journal.atomic(os.path.join(directory, name), data)
+            entries.append({'path': path, 'blob': name, 'size': size, 'sha256': digest, **placement})
+
+        manifest = {'v': 1, 'created': time.time(), 'scope': scope, 'files': entries, 'includesAudioVideo': True}
+        if scope == 'local':
+            for path in _local_files():
+                with open(path, 'rb') as source:
+                    add(_relative(path), source)
+        else:
+            from . import av_storage
+            store = store or media_store.get_store()
+            if store.client is None:
+                raise ValueError('创建云端备份前请配置 B2 或 R2 存储桶')
+            manifest['buckets'] = _bucket_targets(store)
+            manifest['audioVideoBindings'] = av_storage.backup_bindings(av_storage.published_index())
+            for bucket_id, media_scope, key in _cloud_keys(store, manifest['buckets']):
+                with _read_cloud_object(store, bucket_id, media_scope, key) as (data, headers):
+                    add(key, data, scope=media_scope, bucketId=bucket_id, headers=headers)
+        storage_journal.atomic(os.path.join(directory, 'manifest.json'), json.dumps(manifest).encode())
+        verified = _verify_backup_dir(directory)
+        os.rename(directory, os.path.join(root, identity))
+    return identity, verified
 
 
 @storage.serialized
 def create_backup(scope):
-    if scope not in ('local', 'cloud'):
-        raise ValueError('请选择本机备份或云端备份')
-    identity = uuid.uuid4().hex
-    directory = os.path.join(backups_root(), identity)
-    entries = []
-
-    def add(path, data, **placement):
-        name = hashlib.sha256(f"{placement.get('bucketId')}|{placement.get('scope')}|{path}".encode()).hexdigest()
-        storage_journal.atomic(os.path.join(directory, name), data)
-        entries.append({'path': path, 'blob': name, 'size': len(data),
-                        'sha256': hashlib.sha256(data).hexdigest(), **placement})
-
-    manifest = {'v': 1, 'created': time.time(), 'scope': scope, 'files': entries}
-    if scope == 'local':
-        for path in _local_files():
-            with open(path, 'rb') as source:
-                add(_relative(path), source.read())
-    else:
-        store = media_store.get_store()
-        if store.client is None:
-            raise ValueError('创建云端备份前请配置 B2 或 R2 存储桶')
-        manifest['buckets'] = _bucket_targets(store)
-        for bucket_id, media_scope, key in _cloud_keys(store, manifest['buckets']):
-            data, headers = _read_cloud_object(store, bucket_id, media_scope, key)
-            add(key, data, scope=media_scope, bucketId=bucket_id, headers=headers)
-    storage_journal.atomic(os.path.join(directory, 'manifest.json'), json.dumps(manifest).encode())
-    _backup_manifest(identity)
-    return {'status': 'success', 'id': identity, 'files': len(entries), 'scope': scope}
+    identity, manifest = _create_backup(scope)
+    return {'status': 'success', 'id': identity, 'files': len(manifest['files']), 'scope': scope}
 
 
 @storage.serialized
@@ -325,18 +451,69 @@ def _cloud_target(item):
     return item['bucketId'], item['scope'], item['path']
 
 
+def _cloud_snapshot(entries):
+    return {_cloud_target(item): (item['sha256'], item.get('headers', {})) for item in entries}
+
+
+def _cloud_audio_video(item):
+    return item['path'].startswith(('av/', '_maers/av-buckets/'))
+
+
+def _check_cloud_av_restore(directory, manifest, store):
+    """云端恢复会替换对象，先保护仍由发布索引引用的文件及加密范围。"""
+    from . import av_storage
+
+    index = av_storage.published_index()
+    objects = {_cloud_target(item): item for item in manifest['files'] if _cloud_audio_video(item)}
+    if not index and not objects:
+        return
+    bindings = av_storage.backup_bindings(index)
+    saved = manifest.get('audioVideoBindings', {})
+    protected = {name for name, entry in index.items() if entry['scope'] == 'private'}
+    protected.update(name for name, media in av_storage._media().items() if media['groups'])
+    for _, scope, key in objects:
+        if scope != 'public':
+            continue
+        binding = bindings.get(key) or saved.get(key)
+        if protected and (not binding or binding['name'] in protected):
+            raise ValueError('此备份包含当前已加密或无法确认归属的公开音视频，恢复已停止')
+
+    conflict = '此备份与当前发布的音视频不匹配，请选择同一版本的云端备份'
+    for entry in index.values():
+        _, scope, bucket, key = av_storage._placement(store, entry)
+        item = objects.get((bucket, scope, key))
+        route = objects.get((media_store.DEFAULT_BUCKET, 'private', av_storage._policy_key(key)))
+        if not item or not route or item['size'] != entry['storedSize']:
+            raise ValueError(conflict)
+        with open(os.path.join(directory, route['blob']), encoding='utf-8') as source:
+            policy = json.load(source)
+        if not isinstance(policy, dict) or any(policy.get(field) != entry[field] for field in ('key', 'bucketId', 'target')):
+            raise ValueError(conflict)
+        if scope == 'private':
+            if not re.fullmatch(r'[a-f0-9]{64}', str(policy.get('tokenHash'))):
+                raise ValueError(conflict)
+            if key in saved and saved[key]['wrappedHash'] != bindings[key]['wrappedHash']:
+                raise ValueError(conflict)
+
+
 def _restore_cloud(directory, manifest, store, targets):
-    if store.client is None or _bucket_targets(store) != manifest['buckets']:
-        raise ValueError('请恢复备份时的云端桶配置后再继续')
+    """核对实际对象桶后恢复媒体，并登记中途失败时需要执行的回滚。"""
+    buckets = _restore_bucket_targets(store, manifest['buckets'])
     for bucket_id, scope, key in targets:
-        if bucket_id not in manifest['buckets']:
+        if bucket_id not in buckets:
             raise ValueError('云端恢复包含未知的桶')
         _check_remote_target(scope, key)
-    expected = {_cloud_target(item) for item in manifest['files']}
-    for item in sorted(manifest['files'], key=lambda entry: not entry['path'].startswith('_maers/')):
+    selected = {tuple(target) for target in targets}
+    entries = [item for item in manifest['files'] if _cloud_target(item) in selected]
+    def location(bucket_id, scope, key):
+        target, prefix = store.bucket_location(scope, bucket_id)
+        return target, prefix + key
+
+    expected = {location(*_cloud_target(item)) for item in manifest['files']}
+    for item in sorted(entries, key=lambda entry: not entry['path'].startswith('_maers/')):
         _restore_entry(directory, item, store)
     for bucket_id, scope, key in targets:
-        if (bucket_id, scope, key) not in expected:
+        if location(bucket_id, scope, key) not in expected:
             store._delete_remote(scope, key, bucket_id=bucket_id)
     store._routes.clear()
 
@@ -347,56 +524,38 @@ def restore_backup(identity):
     directory, manifest = _backup_manifest(identity)
     scope = manifest['scope']
     if scope == 'local':
-        current = create_backup(scope)
+        safety_backup = create_backup(scope)['id']
         local_targets = {item['path'] for item in manifest['files']}
         batch = uuid.uuid4().hex
         for path in list(_local_files()):
             if _relative(path) not in local_targets:
-                quarantine(path, batch)
+                quarantine(path, batch, source='backup_restore')
         for item in manifest['files']:
             _restore_entry(directory, item, None)
         from . import crypto_keyring
-        crypto_keyring.migrate()
-        storage.on_commit(local_media.migrate_legacy)
+        crypto_keyring._load()
     else:
         store = media_store.get_store()
-        if store.client is None or _bucket_targets(store) != manifest['buckets']:
-            raise ValueError('请恢复备份时的云端桶配置后再继续')
-        current = create_backup(scope)
-        snapshot = _read_verified(_directory('backups', current['id']))
-        targets = sorted({_cloud_target(item) for item in manifest['files'] + snapshot['files']})
-        record = {'kind': 'backup', 'scope': scope, 'id': current['id'], 'targets': targets}
-        storage.compensate(record, lambda: recover_backup(record))
-        _restore_cloud(directory, manifest, store, targets)
-    return {'status': 'success', 'scope': scope, 'restored': len(manifest['files']), 'safety_backup': current['id']}
+        _restore_bucket_targets(store, manifest['buckets'])
+        _check_cloud_av_restore(directory, manifest, store)
+        safety_backup, snapshot = _create_backup(scope, store=store)
+        existing = snapshot['files']
+        previous = _cloud_snapshot(existing)
+        desired = _cloud_snapshot(manifest['files'])
+        targets = sorted(target for target in previous.keys() | desired.keys() if previous.get(target) != desired.get(target))
+        if targets:
+            record = {'kind': 'backup', 'scope': scope, 'id': safety_backup, 'targets': targets}
+            storage.compensate(record, lambda: recover_backup(record))
+            _restore_cloud(directory, manifest, store, targets)
+    return {'status': 'success', 'scope': scope, 'restored': len(manifest['files']), 'safety_backup': safety_backup}
 
 
 def recover_backup(record):
-    directory, manifest = _backup_manifest(record['id'], legacy_journal=True)
-    store = media_store.get_store()
-    if record.get('scope') == 'cloud':
-        if manifest['scope'] != 'cloud':
-            raise ValueError('云端恢复日志与备份范围不匹配')
-        _restore_cloud(directory, manifest, store, record['targets'])
-        return
-    # 旧版事务日志必须先回滚完毕，用户手动恢复只接受新范围或旧版纯本机备份。
-    if store.identity() != record['backend']:
-        raise RuntimeError('Restore original media configuration before recovery')
-    originals = {(item['scope'], item['path']): item for item in manifest['files'] if item.get('scope')}
-    for scope, key in record['targets']:
-        _check_remote_target(scope, key)
-    for scope, key in sorted(record['targets'], key=lambda target: target[1].startswith('_maers/')):
-        if (scope, key) not in originals:
-            if key.startswith('_maers/'):
-                store.delete_policy(key)
-            elif key.startswith('markdown/'):
-                store.delete_content(key, scope=scope)
-            else:
-                store.delete(scope, key)
-    for scope, key in sorted(record['targets'], key=lambda target: not target[1].startswith('_maers/')):
-        item = originals.get((scope, key))
-        if item:
-            _restore_entry(directory, item, store)
+    """按照当前云端备份事务回执还原被中断的对象写入。"""
+    directory, manifest = _backup_manifest(record['id'])
+    if record.get('scope') != 'cloud' or manifest['scope'] != 'cloud':
+        raise ValueError('云端恢复日志与备份范围不匹配')
+    _restore_cloud(directory, manifest, media_store.get_store(), record['targets'])
 
 
 def _validate_external_dir(raw_path, *, must_exist=False):
@@ -484,7 +643,8 @@ def import_backup(raw_path):
         target_dir = dest_root / target_id
         for item in manifest['files']:
             blob_name = item['blob']
-            storage_journal.atomic(str(target_dir / blob_name), (candidate / blob_name).read_bytes())
+            with (candidate / blob_name).open('rb') as source:
+                storage_journal.atomic(str(target_dir / blob_name), source)
         storage_journal.atomic(str(target_dir / 'manifest.json'), manifest_bytes)
         _backup_manifest(target_id)
         imported_ids.append(target_id)
@@ -586,7 +746,9 @@ def list_recovery():
                         data = json.load(source)
                     item = {'id': directory.name, 'created': data['created'], 'files': len(data['files'])}
                     if kind == 'backups':
-                        item['scope'] = _backup_scope(data)
+                        if data.get('scope') not in ('local', 'cloud') or data.get('includesAudioVideo') is not True:
+                            continue
+                        item['scope'] = data['scope']
                     items.append(item)
         result[kind] = sorted(items, key=lambda item: item['created'], reverse=True)
     return result

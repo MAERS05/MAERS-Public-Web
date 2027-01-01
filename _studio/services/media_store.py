@@ -5,41 +5,41 @@ import json
 import mimetypes
 import os
 import re
+from contextlib import closing
 from pathlib import Path
 from threading import Lock
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, IncompleteReadError, ReadTimeoutError, ResponseStreamingError
 import config
 from . import local_media, photo_paths, storage, storage_journal
 
 
 B2_ENDPOINT = re.compile(r'https://s3\.([a-z0-9-]+)\.backblazeb2\.com/?')
 R2_ENDPOINT = re.compile(r'https://([0-9a-f]{32})(?:\.(?:eu|us|fedramp))?\.r2\.cloudflarestorage\.com/?')
-SPLIT_BUCKET_NAMES = {'b2': r'[A-Za-z0-9-]{6,63}', 'r2': r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]'}
+BUCKET_NAMES = {'b2': r'[A-Za-z0-9-]{6,63}', 'r2': r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]'}
 BUCKET_ID = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}')
 DEFAULT_BUCKET = 'default'
+PHOTO_CONTENT_TYPES = {'.webp': 'image/webp', '.avif': 'image/avif'}
+WRITE_BUCKET_FIELDS = tuple(f'{scope}_{kind}' for kind in ('photo', 'audio', 'video')
+                            for scope in ('public', 'private'))
 
 
 def write_buckets(settings):
-    content = settings.get('content_bucket', DEFAULT_BUCKET)
-    defaults = {'public_content': content, 'private_content': content,
-                'public_photo': DEFAULT_BUCKET, 'private_photo': DEFAULT_BUCKET}
+    defaults = dict.fromkeys(WRITE_BUCKET_FIELDS, DEFAULT_BUCKET)
     configured = settings.get('write_buckets', {})
     if not isinstance(configured, dict) or configured.keys() - defaults.keys():
         raise ValueError('写入桶配置无效')
-    return {**defaults, **configured}
+    return {name: configured.get(name, bucket) for name, bucket in defaults.items()}
 
 
 def load_config():
-    tools = os.path.join(config.PROJECT_ROOT, '_studio', 'tools')
-    for filename in ('media_config.json', 'r2_config.json'):
-        path = os.path.join(tools, filename)
-        if os.path.isfile(path):
-            with open(path, encoding='utf-8') as source:
-                value = json.load(source)
-            if not isinstance(value, dict):
-                raise ValueError('Invalid media configuration')
-            return value
-    return {'provider': 'local'}
+    path = os.path.join(config.PROJECT_ROOT, '_studio', 'tools', 'media_config.json')
+    if not os.path.isfile(path):
+        return {'provider': 'local'}
+    with open(path, encoding='utf-8') as source:
+        value = json.load(source)
+    if not isinstance(value, dict):
+        raise ValueError('Invalid media configuration')
+    return value
 
 
 def _key(key):
@@ -51,9 +51,12 @@ class MediaAccessError(PermissionError):
     """可向用户展示的存储权限错误，不包含 SDK 请求或凭据。"""
 
 
+class MediaReadError(OSError):
+    """远端文件读取多次失败。"""
+
+
 def _endpoint(settings):
-    return settings.get('endpoint_url') or (
-        f"https://{settings['account_id']}.r2.cloudflarestorage.com" if settings.get('account_id') else '')
+    return settings.get('endpoint_url', '')
 
 
 def _target_id(settings, bucket):
@@ -66,37 +69,46 @@ def _target_id(settings, bucket):
     return 's3', endpoint, bucket
 
 
-def _pair_signature(pair):
-    targets = (_target_id(target, target['bucket_name']) for target in (pair['public'], pair['private']))
-    return '|'.join(f'{provider}:{"/".join(parts)}' for provider, *parts in targets)
+def _group_signature(group):
+    if 'locations' in group:
+        return '|'.join(_target_signature(group['locations'][scope]['bucket']) for scope in ('public', 'private'))
+    signature = _target_signature(group['bucket'])
+    public, private = _bucket_paths(group)
+    if private == '':
+        return f'private-root:{signature}'
+    return f"{'scoped' if public else 'shared'}:{signature}"
+
+
+def _target_signature(target):
+    provider, *parts = _target_id(target, target['bucket_name'])
+    return f'{provider}:{"/".join(parts)}'
 
 
 def _route_key(key):
-    if key.startswith('markdown/'):
-        MediaStore.content_key(key)
-        return '_maers/content-buckets/' + hashlib.sha256(key.encode()).hexdigest() + '.json'
     return '_maers/photo-buckets/' + hashlib.sha256(_key(key).encode()).hexdigest() + '.json'
 
 
 class MediaStore:
     """业务仅依赖 read/write/delete/exists；SDK 类型和存储桶名封装在这里。"""
     def __init__(self, client=None, public=None, private=None, settings=None, *,
-                 private_client=None, private_settings=None):
+                 private_client=None, private_settings=None, shared_bucket=False, public_prefix='', private_prefix=None):
         self.client = client
         self.public = public
         self.private = private
         self.settings = settings or {}
         self._private_client = client if private_client is None else private_client
         self._private_settings = self.settings if private_settings is None else private_settings
+        self.shared_bucket = shared_bucket
+        self.public_prefix = public_prefix
+        self.private_prefix = ('private/' if shared_bucket else '') if private_prefix is None else private_prefix
         self.bucket_groups = {}
-        self.content_bucket = DEFAULT_BUCKET
+        self.bucket_routes = {}
         self.write_buckets = write_buckets({})
-        self.metadata_bucket = DEFAULT_BUCKET
         self._group_stores = {}
         self._group_lock = Lock()
         self._routes = {}
-        if client is not None and (not public or not private or
-                                   _target_id(self.settings, public) == _target_id(self._private_settings, private)):
+        if client is not None and (not public or not private or (not shared_bucket and
+                                   _target_id(self.settings, public) == _target_id(self._private_settings, private))):
             raise ValueError('Public and private media stores must be separate')
 
     def identity(self):
@@ -107,6 +119,8 @@ class MediaStore:
         private_endpoint = _endpoint(self._private_settings)
         if private_endpoint != endpoint:
             safe['private_endpoint'] = private_endpoint
+        if self.shared_bucket:
+            safe['private_prefix'] = self._remote_prefix('private')
         return hashlib.sha256(json.dumps(safe, sort_keys=True).encode()).hexdigest()
 
     def _bucket(self, scope):
@@ -117,15 +131,20 @@ class MediaStore:
     def _client_for(self, scope):
         return self._private_client if scope == 'private' else self.client
 
+    def _remote_prefix(self, scope):
+        if scope == 'public':
+            return self.public_prefix
+        return self.private_prefix
+
     def bucket_target(self, bucket_id):
         if bucket_id == DEFAULT_BUCKET:
             return self.identity()
         if not isinstance(bucket_id, str) or bucket_id not in self.bucket_groups:
             raise ValueError('未知的存储桶代号')
-        return _pair_signature(self.bucket_groups[bucket_id])
+        return _group_signature(self.bucket_groups[bucket_id])
 
     def bucket_id(self, key):
-        if not self.bucket_groups or not key.startswith(('photos/', 'markdown/')):
+        if not self.bucket_groups or not key.startswith('photos/'):
             return DEFAULT_BUCKET
         route = _route_key(key)
         if route in self._routes:
@@ -159,38 +178,39 @@ class MediaStore:
             self.write_policy(route, json.dumps({'bucketId': bucket_id, 'target': target}).encode())
             self._routes[route] = bucket_id
 
-    def verify_photo_rows(self, rows):
-        from . import media_jobs
-        drafts = media_jobs.drafts(row[field] for row in rows for field in ('path', 'thumb', 'preview') if row.get(field))
-        for row in rows:
-            bucket_id = row.get('bucketId') or row.get('bucket_id') or DEFAULT_BUCKET
-            if bucket_id != DEFAULT_BUCKET:
-                self.bucket_target(bucket_id)
-            for field in ('path', 'thumb', 'preview'):
-                key = row.get(field)
-                draft = drafts.get(key)
-                if draft:
-                    media_jobs.check_target(self, draft)
-                    assigned = draft['bucketId']
-                elif key and bucket_id != DEFAULT_BUCKET:
-                    assigned = self.bucket_id(key)
-                else:
-                    continue
-                if assigned != bucket_id:
-                    raise ValueError('图片索引与云端桶归属不一致，请先完成同步或恢复原配置')
+    def move_photo_route(self, key, bucket_id):
+        if self.bucket_id(key) == bucket_id:
+            return
+        from . import media_groups
+        route = _route_key(key)
+        data = None if bucket_id == DEFAULT_BUCKET else json.dumps({
+            'bucketId': bucket_id, 'target': self.bucket_target(bucket_id),
+        }).encode()
+        before = self.read_policy(route)
+        media_groups.replace_policy(self, route, data, before)
+
+    def photo_location(self, scope, key, bucket_id):
+        target, prefix = self.bucket_location(scope, bucket_id)
+        return target, prefix + _key(key)
+
+    def bucket_location(self, scope, bucket_id):
+        store = self._group(bucket_id)
+        settings = store._private_settings if scope == 'private' else store.settings
+        return _target_id(settings, store._bucket(scope)), store._remote_prefix(scope)
 
     def _group(self, bucket_id):
         if bucket_id == DEFAULT_BUCKET:
             return self
         with self._group_lock:
             if bucket_id not in self._group_stores:
-                self._group_stores[bucket_id] = _split_store(self.bucket_groups[bucket_id])
+                self._group_stores[bucket_id] = _configured_store(self.bucket_groups[bucket_id])
             return self._group_stores[bucket_id]
 
     def _object_request(self, operation, scope, key, *, bucket_id=None, **options):
         store = self._group(self.bucket_id(key) if bucket_id is None else bucket_id)
         try:
-            return getattr(store._client_for(scope), operation)(Bucket=store._bucket(scope), Key=key, **options)
+            return getattr(store._client_for(scope), operation)(Bucket=store._bucket(scope),
+                                                               Key=store._remote_prefix(scope) + key, **options)
         except ClientError as error:
             code = error.response.get('Error', {}).get('Code')
             status = error.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
@@ -199,37 +219,54 @@ class MediaStore:
                 raise MediaAccessError(f'{label}访问被拒绝，请检查媒体凭据是否具有对应存储桶的对象读写权限') from error
             raise
 
-    def read(self, scope, key):
+    @staticmethod
+    def object_revision(response):
+        version = response.get('VersionId')
+        if version and version != 'null':
+            return f'version:{version}'
+        tag = response.get('ETag')
+        return f'etag:{tag}' if tag else None
+
+    def read(self, scope, key, *, bucket_id=None, with_revision=False):
         _key(key)
         if self.client is None:
             if local_media.is_private(key) != (scope == 'private'):
                 raise FileNotFoundError(key)
-            return local_media.path(key).read_bytes()
-        try:
-            response = self._object_request('get_object', scope, key)
-        except KeyError as error:
-            raise FileNotFoundError(key) from error
-        except ClientError as error:
-            if error.response.get('Error', {}).get('Code') in ('404', 'NoSuchKey', 'NotFound'):
+            data = local_media.path(key).read_bytes()
+            return (data, None) if with_revision else data
+        for attempt in range(3):
+            try:
+                response = self._object_request('get_object', scope, key, bucket_id=bucket_id)
+            except KeyError as error:
                 raise FileNotFoundError(key) from error
-            raise
-        stream = response['Body']
-        try:
-            return stream.read()
-        finally:
-            stream.close()
+            except ClientError as error:
+                if error.response.get('Error', {}).get('Code') in ('404', 'NoSuchKey', 'NotFound'):
+                    raise FileNotFoundError(key) from error
+                raise
+            except ReadTimeoutError as error:
+                raise MediaReadError('云端图片读取超时或连接中断，重试后仍失败，请稍后再试。') from error
+            try:
+                with closing(response['Body']) as stream:
+                    data = stream.read()
+                    return (data, self.object_revision(response)) if with_revision else data
+            except (ReadTimeoutError, ResponseStreamingError, IncompleteReadError) as error:
+                # SDK 无法自动重试已经开始读取的响应正文。
+                if attempt == 2:
+                    raise MediaReadError('云端图片读取超时或连接中断，重试后仍失败，请稍后再试。') from error
 
-    def write(self, scope, key, data):
+    def write(self, scope, key, data, *, bucket_id=None, with_revision=False):
         _key(key)
         if self.client is None:
             local_media.keep(key, data)
             local_media.set_private([key], scope == 'private')
             return
-        content_type = mimetypes.guess_type(key)[0] or 'application/octet-stream'
-        self._object_request('put_object', scope, key, Body=data, ContentType=content_type)
+        content_type = PHOTO_CONTENT_TYPES.get(Path(key).suffix.lower()) or mimetypes.guess_type(key)[0] or 'application/octet-stream'
+        response = self._object_request('put_object', scope, key, bucket_id=bucket_id, Body=data, ContentType=content_type)
         # 删除唯一源之前必须校验内容，而不只是检查对象存在。
-        if hashlib.sha256(self.read(scope, key)).digest() != hashlib.sha256(data).digest():
+        if hashlib.sha256(self.read(scope, key, bucket_id=bucket_id)).digest() != hashlib.sha256(data).digest():
             raise RuntimeError('Media checksum verification failed')
+        if with_revision and response:
+            return self.object_revision(response)
 
     def read_private(self, key):
         """本机管理会话优先读图库原目录；缺失时读取私有桶。"""
@@ -240,14 +277,14 @@ class MediaStore:
                 pass
         return self.read('private', key)
 
-    def delete(self, scope, key):
+    def delete(self, scope, key, *, bucket_id=None):
         _key(key)
         if self.client is None:
             if local_media.is_private(key) == (scope == 'private'):
                 storage.remove(local_media.path(key))
                 local_media.set_private([key], False)
         else:
-            self._delete_remote(scope, key)
+            self._delete_remote(scope, key, bucket_id=bucket_id)
 
     def _delete_remote(self, scope, key, *, bucket_id=None):
         bucket_id = self.bucket_id(key) if bucket_id is None else bucket_id
@@ -258,18 +295,19 @@ class MediaStore:
             return
         # B2 始终保留版本；只插入删除标记仍能按旧版本地址读取公开图片。
         paginator = store._client_for(scope).get_paginator('list_object_versions')
-        pages = paginator.paginate(Bucket=store._bucket(scope), Prefix=key)
+        physical_key = store._remote_prefix(scope) + key
+        pages = paginator.paginate(Bucket=store._bucket(scope), Prefix=physical_key)
         versions = [entry for page in pages for field in ('Versions', 'DeleteMarkers')
-                    for entry in page.get(field, []) if entry['Key'] == key]
+                    for entry in page.get(field, []) if entry['Key'] == physical_key]
         for entry in versions:
             self._object_request('delete_object', scope, key, bucket_id=bucket_id, VersionId=entry['VersionId'])
 
-    def exists(self, scope, key):
+    def exists(self, scope, key, *, bucket_id=None):
         _key(key)
         if self.client is None:
             return local_media.is_private(key) == (scope == 'private') and local_media.path(key).is_file()
         try:
-            self._object_request('head_object', scope, key)
+            self._object_request('head_object', scope, key, bucket_id=bucket_id)
             return True
         except KeyError:
             return False
@@ -278,67 +316,31 @@ class MediaStore:
                 return False
             raise
 
-    @staticmethod
-    def content_key(key):
-        """正文镜像只允许 markdown/<模块>/<文件>.md，拒绝越界、隐藏段与反斜杠。"""
-        if not isinstance(key, str) or '\\' in key or not key.endswith('.md'):
-            raise ValueError('Invalid content key')
-        parts = key.split('/')
-        if len(parts) < 3 or parts[0] != 'markdown' or parts[1] == 'private' or any(part in ('', '.', '..') or ':' in part for part in parts):
-            raise ValueError('Invalid content key')
-        return key
-
-    def write_content(self, key, data, scope='public'):
-        """把正文写入指定存储桶（公开或私有）并校验内容；Cache-Control 要求每次回源校验。"""
-        self.content_key(key)
-        if self.client is None:
-            raise RuntimeError('Content mirror requires remote storage')
-        self._object_request('put_object', scope, key, Body=data,
-                             ContentType='text/markdown; charset=utf-8',
-                             CacheControl='private, max-age=0, must-revalidate' if scope == 'private' else 'public, max-age=0, must-revalidate')
-        if hashlib.sha256(self._read_content(key, scope=scope)).digest() != hashlib.sha256(data).digest():
-            raise RuntimeError('Content checksum verification failed')
-
-    def _read_content(self, key, scope='public'):
-        response = self._object_request('get_object', scope, key)
-        try:
-            return response['Body'].read()
-        finally:
-            response['Body'].close()
-
-    def delete_content(self, key, scope='public'):
-        self.content_key(key)
-        if self.client is None:
-            raise RuntimeError('Content mirror requires remote storage')
-        # 与图片一致永久移除全部版本：正文被修改或删除后，B2 不能继续保留可读的旧版本。
-        self._delete_remote(scope, key)
-
-    def content_keys(self, scope='public'):
-        """列出指定存储桶（公开或私有）中全部正文镜像对象，用于清理已删除的正文。"""
-        if self.client is None:
-            raise RuntimeError('Content mirror requires remote storage')
-        return sorted({key for key in self._list_keys(scope, 'markdown/') if key.endswith('.md')})
-
     def _list_keys(self, scope, prefix, *, bucket_id=None):
         if bucket_id is not None:
             groups = (bucket_id,)
         elif prefix.startswith('_maers/'):
-            groups = tuple(dict.fromkeys((DEFAULT_BUCKET, self.metadata_bucket)))
+            groups = (DEFAULT_BUCKET,)
         else:
             groups = (DEFAULT_BUCKET, *self.bucket_groups)
+        seen = set()
         for bucket_id in groups:
             store = self._group(bucket_id)
+            location = store._remote_prefix(scope)
+            target = store._private_settings if scope == 'private' else store.settings
+            placement = (_target_id(target, store._bucket(scope)), location)
+            if placement in seen:
+                continue
+            seen.add(placement)
             paginator = store._client_for(scope).get_paginator('list_objects_v2')
-            for page in paginator.paginate(Bucket=store._bucket(scope), Prefix=prefix):
-                yield from (item['Key'] for item in page.get('Contents', []))
+            for page in paginator.paginate(Bucket=store._bucket(scope), Prefix=location + prefix):
+                yield from (item['Key'][len(location):] for item in page.get('Contents', []))
 
     def keys(self, scope, include_policies=False):
         def allowed(key):
             if key.startswith('photos/'):
                 return True
             if scope == 'private' and include_policies:
-                if key.startswith(('_maers/content-buckets/', '_maers/content-groups/')):
-                    return False
                 try:
                     self._policy_key(key)
                     return True
@@ -357,17 +359,18 @@ class MediaStore:
         prefixes = ['photos/'] + (['_maers/'] if include_policies and scope == 'private' else [])
         return sorted({key for prefix in prefixes for key in self._list_keys(scope, prefix) if allowed(key)})
 
-    def recovery_record(self, action, keys):
+    def recovery_record(self, action, keys, *, bucket_id=None):
         record = {'kind': 'media', 'backend': self.identity(), 'action': action, 'keys': list(keys)}
         if self.bucket_groups:
             record['bucketTargets'] = {bucket_id: self.bucket_target(bucket_id) for bucket_id in self.bucket_groups}
-            record['metadataBucket'] = self.metadata_bucket
+        if bucket_id is not None:
+            record['bucketId'] = bucket_id
         return record
 
     @staticmethod
     def _policy_key(key):
-        if not re.fullmatch(r'_maers/(?:(?:media-groups|content-groups|photo-buckets|content-buckets)/[0-9a-f]{64}|'
-                            r'private-token|private-tokens/(?:default|g_[0-9a-f]{32}))\.json', key):
+        if not re.fullmatch(r'_maers/(?:(?:media-groups|photo-buckets|av-buckets)/[0-9a-f]{64}|'
+                            r'private-tokens/g_[0-9a-f]{32})\.json', key):
             raise ValueError('Invalid private media policy key')
         return key
 
@@ -377,9 +380,7 @@ class MediaStore:
         if self.client is None:
             path = self._policy_path(key)
             return path.read_bytes() if path.is_file() else None
-        metadata = self._group(self.metadata_bucket)
-        value = metadata._read_remote_policy(key)
-        return self._read_remote_policy(key) if metadata is not self and value is None else value
+        return self._read_remote_policy(key)
 
     def _read_remote_policy(self, key):
         try:
@@ -397,14 +398,13 @@ class MediaStore:
 
     def write_policy(self, key, data):
         self._policy_key(key)
-        if key.startswith(('_maers/photo-buckets/', '_maers/content-buckets/')):
+        if key.startswith('_maers/photo-buckets/'):
             self._decode_route(data)
         self._routes.pop(key, None)
         if self.client is None:
             storage_journal.atomic(str(self._policy_path(key)), data)
         else:
-            self._group(self.metadata_bucket)._object_request('put_object', 'private', key, Body=data,
-                                                              ContentType='application/json')
+            self._object_request('put_object', 'private', key, Body=data, ContentType='application/json')
         if self.read_policy(key) != data:
             raise RuntimeError('Private media policy verification failed')
 
@@ -416,11 +416,7 @@ class MediaStore:
             if path.is_file():
                 path.unlink()
         else:
-            metadata = self._group(self.metadata_bucket)
-            # 先移除旧位置，避免删除新记录后又读到旧权限。
             self._delete_remote('private', key)
-            if metadata is not self:
-                metadata._delete_remote('private', key)
 
     def _policy_path(self, key):
         self._policy_key(key)
@@ -432,8 +428,8 @@ class MediaStore:
 
 
 def _s3_client(settings):
-    provider = settings.get('provider', 's3')
-    if provider not in ('s3', 'r2', 'b2'):
+    provider = settings.get('provider')
+    if provider not in ('r2', 'b2'):
         raise ValueError('Unsupported media provider')
     import boto3
     from botocore.config import Config
@@ -456,66 +452,118 @@ def _s3_client(settings):
                       request_checksum_calculation='when_required', response_checksum_validation='when_required'))
 
 
-def _validate_pair(pair):
-    if not isinstance(pair, dict):
-        raise ValueError('Invalid storage bucket group')
-    for target in (pair.get('public'), pair.get('private')):
-        if not isinstance(target, dict) or target.get('provider') not in ('b2', 'r2'):
-            raise ValueError('Configure B2 or R2 for both public and private media')
-        provider, bucket = target['provider'], target.get('bucket_name')
-        if not isinstance(bucket, str) or not re.fullmatch(SPLIT_BUCKET_NAMES[provider], bucket):
-            raise ValueError('Invalid media bucket_name')
-        endpoint = target.get('endpoint_url')
-        if not isinstance(endpoint, str) or not (B2_ENDPOINT if provider == 'b2' else R2_ENDPOINT).fullmatch(endpoint):
-            raise ValueError('Use the bucket S3 endpoint_url for the configured provider')
+def _validated_target(target):
+    if not isinstance(target, dict) or target.get('provider') not in ('b2', 'r2'):
+        raise ValueError('请选择 B2 或 R2 存储服务')
+    provider, bucket = target['provider'], target.get('bucket_name')
+    if not isinstance(bucket, str) or not re.fullmatch(BUCKET_NAMES[provider], bucket):
+        raise ValueError('Invalid media bucket_name')
+    endpoint = target.get('endpoint_url')
+    if not isinstance(endpoint, str) or not (B2_ENDPOINT if provider == 'b2' else R2_ENDPOINT).fullmatch(endpoint):
+        raise ValueError('Use the bucket S3 endpoint_url for the configured provider')
+    return target
 
 
-def _split_store(pair):
-    public, private = pair['public'], pair['private']
-    return MediaStore(_s3_client(public), public['bucket_name'], private['bucket_name'], public,
-                      private_client=_s3_client(private), private_settings=private)
+def _bucket_paths(group):
+    paths = group.get('paths', {'public': '', 'private': 'private/'})
+    if (not isinstance(paths, dict) or set(paths) != {'public', 'private'} or
+            paths['public'] not in ('', 'public/') or paths['private'] not in ('', 'private/') or
+            paths['public'] == paths['private']):
+        raise ValueError('Invalid media bucket paths')
+    return paths['public'], paths['private']
 
 
-def legacy_bucket_names(settings):
-    return (settings.get('public_bucket_name') or settings.get('bucket_name') or 'maers-photos-public',
-            settings.get('private_bucket_name') or 'maers-photos-private')
+def primary_bucket_id(settings):
+    return settings.get('primary_bucket_id', DEFAULT_BUCKET)
 
 
-def _default_store(settings):
-    if 'public' in settings or 'private' in settings:
-        _validate_pair(settings)
-        return _split_store(settings)
-    if settings.get('provider') == 'local':
-        root = settings.get('root') or os.path.join(storage_journal.local_root(), 'media')
-        if not os.path.isabs(root):
-            root = os.path.join(config.PROJECT_ROOT, root)
-        return MediaStore(settings={**settings, 'provider': 'local', 'root': os.path.realpath(root)})
-    public, private = legacy_bucket_names(settings)
-    return MediaStore(_s3_client(settings), public, private, settings)
+def primary_bucket(settings):
+    return {key: settings[key] for key in ('bucket', 'paths') if key in settings} if 'bucket' in settings else None
+
+
+def physical_buckets(settings):
+    groups = {primary_bucket_id(settings): primary_bucket(settings)}
+    for identity, group in settings.get('bucket_groups', {}).items():
+        if identity in groups:
+            raise ValueError('Invalid duplicate storage bucket ID')
+        if not isinstance(group, dict) or set(group) - {'bucket', 'paths'} or 'bucket' not in group:
+            raise ValueError('Invalid storage bucket group')
+        groups[identity] = group
+    return groups
+
+
+def visible_bucket_id(settings, identity, scope):
+    return settings.get('bucket_routes', {}).get(identity, {}).get(scope, identity)
+
+
+def _configured_store(group):
+    if 'locations' in group:
+        public, private = (group['locations'][scope] for scope in ('public', 'private'))
+        first, second = public['bucket'], private['bucket']
+        return MediaStore(_s3_client(first), first['bucket_name'], second['bucket_name'], first,
+                          private_client=_s3_client(second), private_settings=second,
+                          public_prefix=_bucket_paths(public)[0], private_prefix=_bucket_paths(private)[1])
+    target = _validated_target(group['bucket'])
+    public, private = _bucket_paths(group)
+    return MediaStore(_s3_client(target), target['bucket_name'], target['bucket_name'], target,
+                      shared_bucket=True, public_prefix=public, private_prefix=private)
 
 
 def get_store(settings=None):
     settings = load_config() if settings is None else settings
-    if settings.get('metadata_bucket', DEFAULT_BUCKET) != DEFAULT_BUCKET:
-        raise ValueError('归属与权限记录固定使用默认私密桶；旧配置请先迁移记录，再将 metadata_bucket 改为 default')
-    store = _default_store(settings)
-    groups = settings.get('bucket_groups', {})
-    if not isinstance(groups, dict) or (groups and store.client is None):
-        raise ValueError('Additional bucket groups require a remote default store')
-    targets = {_target_id(store.settings, store.public), _target_id(store._private_settings, store.private)} if groups else set()
-    for identity, pair in groups.items():
-        if not isinstance(identity, str) or not BUCKET_ID.fullmatch(identity) or identity == DEFAULT_BUCKET:
-            raise ValueError('Invalid storage bucket group ID')
-        _validate_pair(pair)
-        for scope in ('public', 'private'):
-            target = _target_id(pair[scope], pair[scope]['bucket_name'])
-            if target in targets:
-                raise ValueError('每个存储位置必须使用独立的桶')
-            targets.add(target)
+    if settings.get('provider') == 'local':
+        if settings.get('bucket_groups') or settings.get('bucket_routes'):
+            raise ValueError('Additional bucket groups require a remote default store')
+        root = settings.get('root') or os.path.join(storage_journal.local_root(), 'media')
+        if not os.path.isabs(root):
+            root = os.path.join(config.PROJECT_ROOT, root)
+        store = MediaStore(settings={**settings, 'provider': 'local', 'root': os.path.realpath(root)})
+        store.write_buckets = write_buckets(settings)
+        for bucket in store.write_buckets.values():
+            store.bucket_target(bucket)
+        return store
+
+    primary = primary_bucket_id(settings)
+    groups = {}
+    seen = set()
+    for identity, group in physical_buckets(settings).items():
+        if not isinstance(identity, str) or not BUCKET_ID.fullmatch(identity):
+            raise ValueError('Invalid storage bucket ID')
+        if group is None:
+            raise ValueError('请先接入默认存储桶')
+        target = _validated_target(group['bucket'])
+        _bucket_paths(group)
+        location = _target_id(target, target['bucket_name'])
+        if location in seen:
+            raise ValueError('已添加过这个桶，请在写入位置中选择它')
+        seen.add(location)
+        groups[identity] = group
+
+    routes = settings.get('bucket_routes', {})
+    if primary == DEFAULT_BUCKET:
+        if routes:
+            raise ValueError('默认存储桶已直接配置，不需要路由')
+    else:
+        if (not isinstance(routes, dict) or set(routes) != {DEFAULT_BUCKET}):
+            raise ValueError('默认存储桶路由无效')
+        locations = routes[DEFAULT_BUCKET]
+        if (not isinstance(locations, dict) or set(locations) != {'public', 'private'}
+                or locations['private'] != primary or locations['public'] == primary
+                or any(name not in groups for name in locations.values())):
+            raise ValueError('默认存储桶路由无效')
+        groups[DEFAULT_BUCKET] = {'locations': {scope: groups[name] for scope, name in locations.items()}}
+    default_group = groups.pop(DEFAULT_BUCKET)
+    store = _configured_store(default_group)
     store.bucket_groups = groups
-    store.content_bucket = settings.get('content_bucket', DEFAULT_BUCKET)
+    store.bucket_routes = routes
+    for scope, identity in store.bucket_routes.get(DEFAULT_BUCKET, {}).items():
+        group = groups[identity]
+        target = group['bucket']
+        public, private = _bucket_paths(group)
+        store._group_stores[identity] = MediaStore(store._client_for(scope), target['bucket_name'], target['bucket_name'],
+                                                   target, shared_bucket=True, public_prefix=public, private_prefix=private)
     store.write_buckets = write_buckets(settings)
-    for bucket in (store.content_bucket, store.metadata_bucket, *store.write_buckets.values()):
+    for bucket in store.write_buckets.values():
         store.bucket_target(bucket)
     return store
 
@@ -533,8 +581,7 @@ def recover(record):
         return
     if record.get('kind') != 'media' or record.get('backend') != store.identity():
         raise RuntimeError('Restore the original media configuration before recovery')
-    if (record.get('metadataBucket', store.metadata_bucket) != store.metadata_bucket or
-            any(store.bucket_target(bucket_id) != target for bucket_id, target in record.get('bucketTargets', {}).items())):
+    if any(store.bucket_target(bucket_id) != target for bucket_id, target in record.get('bucketTargets', {}).items()):
         raise RuntimeError('Restore the original bucket groups before recovery')
     keys = record['keys']
     for key in keys:
@@ -544,7 +591,7 @@ def recover(record):
             store.write('public', key, store.read_private(key))
     elif record['action'] == 'retract_public':
         for key in keys:
-            store.delete('public', key)
+            store.delete('public', key, bucket_id=record.get('bucketId'))
     elif record['action'] == 'retract_private':
         for key in keys:
             store.delete('private', key)

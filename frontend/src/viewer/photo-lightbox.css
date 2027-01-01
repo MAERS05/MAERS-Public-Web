@@ -1,0 +1,85 @@
+/* PhotoSwipe 全屏查看器的控制栏、图片质量入口与移动端布局。 */
+
+.maers-photoswipe { --pswp-icon-color: #fff; }
+.maers-photoswipe .pswp__top-bar { height: 48px; padding: 4px 12px; background: transparent; }
+.maers-photoswipe .pswp__button--close { width: 36px; height: 40px; margin-right: 4px; }
+.maers-photoswipe .pswp__button--close .pswp__icn { width: 22px; height: 22px; top: 9px; left: 7px; }
+.maers-photoswipe .maers-photo-caption {
+  position: fixed;
+  inset-inline: 5%;
+  bottom: calc(100px + env(safe-area-inset-bottom, 0px));
+  color: #e0e0e0;
+  text-align: center;
+  font-size: 14px;
+  line-height: 1.5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+.maers-photoswipe .pswp__counter {
+  position: fixed;
+  inset-inline: 0;
+  bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+  height: 24px;
+  margin: 0;
+  line-height: 24px;
+  font-size: 12px;
+  letter-spacing: .12em;
+  text-align: center;
+  text-shadow: none;
+  pointer-events: none;
+}
+.maers-photoswipe .pswp__button--arrow {
+  position: fixed;
+  top: auto;
+  bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  width: 48px;
+  height: 48px;
+  margin: 0;
+  visibility: visible;
+}
+.maers-photoswipe .pswp__button--arrow--prev { left: calc(50% - 64px); right: auto; }
+.maers-photoswipe .pswp__button--arrow--next { left: calc(50% + 16px); right: auto; }
+.maers-photoswipe .pswp__button--arrow .pswp__icn { width: 32px; height: 32px; top: 8px; left: 8px; right: auto; margin: 0; }
+.maers-photoswipe .pswp__preloader { width: 30px; height: 40px; }
+.maers-photoswipe .pswp__preloader .pswp__icn { width: 18px; height: 18px; top: 11px; left: 6px; }
+.maers-photoswipe .pswp__button--quality {
+  width: auto;
+  min-width: 44px;
+  height: 40px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--pswp-icon-color);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.maers-photoswipe .pswp__button--quality:focus-visible { border-radius: 5px; outline: 2px solid currentColor; outline-offset: -4px; }
+.maers-photoswipe .pswp__button--quality[aria-busy="true"] { opacity: .65; cursor: progress; }
+
+@media (hover: hover) {
+  .maers-photoswipe .pswp__button--arrow > svg {
+    opacity: .75;
+    transition: opacity 120ms ease-out;
+  }
+  .maers-photoswipe .pswp__button--arrow:hover > svg { opacity: 1; }
+}
+
+@media (max-width: 760px) {
+  .maers-photoswipe .pswp__top-bar {
+    display: grid;
+    height: 92px;
+    grid-template-columns: 1fr auto;
+    grid-template-rows: 40px 44px;
+    grid-template-areas:
+      "loading close"
+      ". quality";
+    align-items: center;
+  }
+  .maers-photoswipe .pswp__preloader { grid-area: loading; }
+  .maers-photoswipe .pswp__button--close { grid-area: close; justify-self: end; }
+  .maers-photoswipe .pswp__button--quality { grid-area: quality; }
+}

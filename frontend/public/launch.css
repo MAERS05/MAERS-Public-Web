@@ -1,0 +1,36 @@
+/* 本机启动页和管理后台共用的静态画面。 */
+.admin-opening {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 20px;
+  margin: 0;
+  padding: 24px;
+  background: var(--background, #f8f5ef);
+  color: var(--primary, #5b3543);
+  font: 400 24px/1.3 Georgia, "Songti SC", "Microsoft YaHei", serif;
+  letter-spacing: -.035em;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.admin-opening::before {
+  content: "";
+  width: 64px;
+  height: 64px;
+  background: url("./pwa/app-icon.svg") center / contain no-repeat;
+}
+
+@media (prefers-color-scheme: dark) {
+  .admin-opening {
+    background: var(--background, #010101);
+    color: var(--primary, #ededed);
+  }
+}
+
+.admin-opening[role="alert"] {
+  font: 16px/1.65 system-ui, "Microsoft YaHei", sans-serif;
+  letter-spacing: normal;
+}

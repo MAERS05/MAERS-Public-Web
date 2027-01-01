@@ -5,6 +5,7 @@
 import http.server
 import os
 import json
+import re
 import urllib.parse
 import sys
 import subprocess
@@ -14,13 +15,15 @@ import secrets
 import socket
 import mimetypes
 import threading
-from services import private_session, operation_status
+from services import category_covers, category_protection, douban_books, local_av, private_session, operation_status, resource_categories
+from services.catalog_http import CatalogError
 
 import config
 
 # ================= 0. 依赖库自动检测与安装 =================
 REQUIRED_PACKAGES = [
     ("Pillow", "PIL"),
+    ("numpy", "numpy"),
     ("pillow-avif-plugin", "pillow_avif"),
     ("pillow-heif", "pillow_heif"),
     ("boto3", "boto3"),
@@ -28,19 +31,23 @@ REQUIRED_PACKAGES = [
 
 def ensure_dependencies():
     """只安装已锁定的依赖；安装失败时停止启动，避免使用不确定的环境。"""
+    if importlib.util.find_spec('pip') is None:
+        subprocess.check_call([sys.executable, '-m', 'ensurepip'])
+    from pip._vendor.packaging.requirements import Requirement
+
     requirements = os.path.join(config.BASE_DIR, 'requirements.txt')
     with open(requirements, encoding='utf-8') as source:
-        pinned = [line.strip().split('==') for line in source
+        pinned = [Requirement(line.strip()) for line in source
                   if line.strip() and not line.lstrip().startswith('#')]
-    for package, version in pinned:
+    for requirement in pinned:
+        if requirement.marker is not None and not requirement.marker.evaluate():
+            continue
         try:
-            installed = importlib.metadata.version(package)
+            installed = importlib.metadata.version(requirement.name)
         except importlib.metadata.PackageNotFoundError:
             installed = None
-        if installed != version:
+        if str(requirement.specifier) != f'=={installed}':
             print("  [ DEPS ] 📦 安装锁定版本依赖 | Installing pinned dependencies...")
-            if importlib.util.find_spec('pip') is None:
-                subprocess.check_call([sys.executable, '-m', 'ensurepip'])
             subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-r', requirements])
             break
     for package, module in REQUIRED_PACKAGES:
@@ -74,6 +81,10 @@ class LocalServer(http.server.ThreadingHTTPServer):
     def status(self):
         with self._status_lock:
             status = {**self._status, 'draining': self._draining, 'active': operation_status.active_count()}
+            status['storageSync'] = operation_status.running_progress(kind=operation_status.STORAGE_SYNC)
+            if status['storageSync'] is not None:
+                status['storageSync']['canPause'] = True
+            status['storagePaused'] = operation_status.storage_paused()
             if status['active']:
                 status['operation'] = operation_status.running_progress()
             if self._draining and status['state'] == 'ready':
@@ -87,16 +98,14 @@ class LocalServer(http.server.ThreadingHTTPServer):
     def initialize(self):
         """恢复期间只开放状态与退出接口，业务读取等待恢复完成。"""
         try:
-            routes.storage.recover(progress=self.startup_progress)
+            from services import cms, crypto_keyring, photos, storage
+            storage.recover(progress=self.startup_progress)
             self.startup_progress(message='正在检查密钥环')
-            routes.crypto_keyring.migrate()
-            self.startup_progress(message='正在整理本机图片目录')
-            from services import local_media
-            local_media.migrate_legacy()
-            self.startup_progress(message='正在重建图片索引')
-            routes.photos.rebuild_cache()
-            self.startup_progress(message='正在重建内容索引')
-            routes.cms.rebuild_cache()
+            crypto_keyring._load()
+            self.startup_progress(message='正在检查图片索引')
+            photos.prepare_gallery()
+            self.startup_progress(message='正在检查作品索引')
+            cms.validate_sources()
             with self._status_lock:
                 self._status.update(state='ready', message='后台已就绪', done=0, total=0)
             print(f"  [ SERVER ] 🚀 后台已就绪 | Studio ready: http://localhost:{self.server_address[1]}")
@@ -134,15 +143,17 @@ class LocalServer(http.server.ThreadingHTTPServer):
 
     @property
     def allowed_origins(self):
-        return {f'http://{host}' for host in self.allowed_hosts}
+        return {f'http://{host}' for host in self.allowed_hosts} | config.FRONTEND_ORIGINS
 
 # ================= 3. 请求处理 =================
 
 def _is_private_static_path(path):
     """按 Windows 路径语义拒绝内部目录、隐藏文件、凭据及数据流别名。"""
     parts = [part.casefold().rstrip(' .') for part in path.replace('\\', '/').split('/') if part]
+    if len(parts) >= 3 and parts[0] == 'photos' and parts[2] == category_covers.DIRECTORY:
+        return True
     return any(not part or part.startswith('.') or ':' in part for part in parts) or bool(
-        parts and (parts[0] == '_studio' or parts[-1] in ('r2_config.json', 'media_config.json')))
+        parts and (parts[0] == '_studio' or parts[-1] == 'media_config.json'))
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -185,6 +196,20 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if not startup_path and (status['state'] != 'ready' or status['draining']):
             self._reject(503, status['message'], 'studio_unavailable')
             return False
+        raw_scope = relative.split('/')[0].casefold()
+        if self.command in ('GET', 'HEAD') and (raw_scope in (
+                'data', 'photos', 'markdown', 'audio', 'audios', 'video', 'videos')
+                or relative.casefold().startswith('frontend/dist/')):
+            try:
+                if resource_categories.protected_categories():
+                    trusted = secrets.compare_digest(self.headers.get('X-MAERS-Token', ''), self.server.session_token)
+                    with private_session.context(trusted):
+                        if not private_session.active():
+                            self._reject(404, 'Not found')
+                            return False
+            except (OSError, ValueError):
+                self._reject(503, '无法读取类别保护设置')
+                return False
         if routes is not None and relative.split('/')[0].casefold() in ('data', 'photos', 'markdown'):
             try:
                 with routes.storage.LOCK:
@@ -194,26 +219,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 return False
         return True
 
-    def translate_path(self, path):
-        """GET 与 HEAD 共用干净页面路径，分类地址映射到同一份图库页面。"""
-        parsed = urllib.parse.urlsplit(path)
-        parts = parsed.path.strip('/').split('/')
-        if len(parts) == 2 and parts[0] == 'photos':
-            path = '/photos.html'
-        elif len(parts) == 1 and parts[0] and '.' not in parts[0]:
-            page = '/' + parts[0] + '.html'
-            if os.path.isfile(super().translate_path(page)):
-                path = page
-        return super().translate_path(path)
 
     def end_headers(self):
         origin = getattr(self, 'headers', {}).get('Origin')
         if origin in self.server.allowed_origins:
             self.send_header('Access-Control-Allow-Origin', origin)
+            self.send_header('Access-Control-Allow-Credentials', 'true')
         self.send_header('Vary', 'Origin')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-MAERS-App', 'MAERS-Public-Web')
-        # 🔥 Disable Caching
+        self.send_header('X-MAERS-Backend', urllib.parse.quote(config.PROJECT_ROOT, safe=''))
+        self.send_header('X-MAERS-Admin-Version', config.ADMIN_UI_VERSION)
+        # 本机索引在编辑后即时刷新，浏览器应重新读取当前响应。
         self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
         self.send_header('Pragma', 'no-cache')
         self.send_header('Expires', '0')
@@ -237,45 +254,63 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 return self._reject(403, 'Session client header required')
             return self._send_json(200, {'token': self.server.session_token})
 
-        # 友好的无扩展名路由映射
-        if parsed.path in ('/admin', '/admin-portal'):
-            self.path = '/admin-portal.html'
-            return super().do_GET()
+        if parsed.path == '/':
+            return self._send_json(200, {'app': 'MAERS Backend', 'frontend': False,
+                                         'status': '/api/studio/status'})
 
         private = private_session
         trusted = secrets.compare_digest(self.headers.get('X-MAERS-Token', ''), self.server.session_token)
-        if parsed.path.startswith('/api/storage/') and not trusted:
+        if parsed.path.startswith(('/api/storage/', '/api/tmdb/', '/api/catalog/', '/api/cms/document', '/api/space/')) and not trusted:
             return self._reject(403, 'Invalid session token', 'invalid_session')
-        if parsed.path == '/api/crypto/keyring' and not trusted:
+        if parsed.path in ('/api/crypto/keyring', '/api/crypto/admin-status') and not trusted:
             return self._reject(403, 'Invalid session token', 'invalid_session')
-        if parsed.path.startswith('/api/private/media/'):
-            if not private.media_authorized(self.headers.get('Cookie')):
-                return self._reject(403, 'Private media authorization required')
-            key = urllib.parse.unquote(parsed.path[len('/api/private/media/'):])
+        if parsed.path in ('/api/cms/fetch', '/api/cms/tag_catalog'):
             try:
-                with routes.storage.LOCK, private.context():
-                    content = private.media_bytes(key)
-                return self._send_bytes(mimetypes.guess_type(key)[0] or 'application/octet-stream', content)
-            except ConnectionError:
-                self.close_connection = True
-                return
-            except (ValueError, OSError):
-                return self._reject(403, 'Private media is not available')
+                if resource_categories.protected_categories():
+                    with private.context(trusted):
+                        if not private.active():
+                            return self._reject(403, '请先验证主密码', 'private_admin_required')
+            except (OSError, ValueError):
+                return self._reject(503, '无法读取类别保护设置')
+        if parsed.path in ('/api/library/resource-category-cover', '/api/private/media/_category-cover'):
+            try:
+                name = query.get('name', [''])[0]
+                protected = any(category['cover'] == name for category in resource_categories.protected_categories())
+                admin_cover = parsed.path.startswith('/api/private/') and private.media_authorized(self.headers.get('Cookie'))
+                if protected and not admin_cover:
+                    return self._reject(404, '类别封面不存在')
+                return self._send_bytes('image/webp', resource_categories.read_cover(name))
+            except (OSError, ValueError):
+                return self._reject(404, '类别封面不存在')
+        if parsed.path.startswith('/api/private/media/'):
+            key = urllib.parse.unquote(parsed.path[len('/api/private/media/'):])
+            if key == '_category-preview':
+                if not private.media_authorized(self.headers.get('Cookie')):
+                    return self._reject(403, 'Private media authorization required')
+                return self._send_json(200, {'authorized': True})
+            return self._reject(404, 'Private media is not available')
         try:
+            if parsed.path.startswith('/api/library/musicdl/') or parsed.path.startswith('/api/library/radio/'):
+                scope = 'music' if '/musicdl/' in parsed.path else 'radio'
+                with private.context(trusted):
+                    if not category_protection.permit_library_item(
+                            scope, query.get('id', [''])[0], self.headers.get('X-MAERS-Category-Proof')):
+                        return self._reject(404, 'Not found')
+            if parsed.path == '/api/library/douban/cover':
+                return self._send_bytes(*douban_books.cover_image(query.get('url', [''])[0]))
             with private.context(trusted):
                 if trusted:
                     private.require_ready(parsed.path)
                 code, data = routes.dispatch_get(parsed.path, query)
                 if data is not None:
+                    if parsed.path == '/api/crypto/admin-status' and code == 200:
+                        data = {**data, 'authorized': private.entry_authorized(self.headers.get('Cookie'))}
                     return self._send_json(code, data)
-                if trusted:
-                    with routes.storage.LOCK:
-                        content = private.static(self.translate_path(self.path))
-                    if content is not None:
-                        return self._send_bytes(*content)
         except ConnectionError:
             self.close_connection = True
             return
+        except CatalogError as error:
+            return self._send_json(error.status, {'error': str(error)})
         except PermissionError:
             return self._reject(403, '请先验证主密码', 'private_admin_required')
         except (ValueError, OSError):
@@ -292,9 +327,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         token = self.headers.get('X-MAERS-Token', '')
         if not secrets.compare_digest(token.encode('utf-8'), self.server.session_token.encode('ascii')):
             return self._reject(403, 'Invalid session token', 'invalid_session')
+        if (parsed.path.rstrip('/') == '/api/catalog/resource-favorites' and
+                urllib.parse.urlsplit(self.headers['Origin']).hostname not in ('127.0.0.1', 'localhost', '::1')):
+            return self._reject(403, '收藏只能在本机观看端修改', 'local_studio_required')
 
         is_upload = parsed.path.rstrip('/') == '/upload'
-        if not is_upload and self.headers.get_content_type() != 'application/json':
+        is_local_media = parsed.path.rstrip('/') == local_av.UPLOAD_PATH
+        if is_local_media and self.headers.get_content_type() != 'application/octet-stream':
+            return self._reject(415, 'Content-Type must be application/octet-stream')
+        if not is_upload and not is_local_media and self.headers.get_content_type() != 'application/json':
             return self._reject(415, 'Content-Type must be application/json')
         if self.headers.get('Transfer-Encoding') is not None:
             return self._reject(400, 'Transfer-Encoding is not supported')
@@ -305,6 +346,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._reject(400, 'Invalid Content-Length')
         try:
             length = int(lengths[0])
+        except (ValueError, OverflowError):
+            return self._reject(400, 'Invalid Content-Length')
+        if is_local_media:
+            return self._receive_local_media(length)
+        try:
             raw = self.rfile.read(length)
         except (ValueError, OverflowError):
             return self._reject(400, 'Invalid Content-Length')
@@ -331,9 +377,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._send_json(200, {'status': 'draining'})
             self.server.request_shutdown()
             return
+        if parsed.path == '/api/studio/storage-pause':
+            if urllib.parse.urlsplit(self.headers['Origin']).hostname not in ('127.0.0.1', 'localhost', '::1'):
+                return self._reject(403, 'Local studio origin required')
+            return self._send_json(200, {'requested': operation_status.request_storage_pause()})
 
         try:
-            identity = operation_status.start(query.get('_operation', [None])[0])
+            kind = operation_status.STORAGE_SYNC if parsed.path.rstrip('/') == '/api/relay/publish-storage' else None
+            identity = operation_status.start(query.get('_operation', [None])[0], kind=kind)
         except ValueError as error:
             return self._reject(409, str(error))
         try:
@@ -341,7 +392,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 operation_status.update('正在处理图片' if is_upload else '正在处理')
                 code, data = routes.dispatch_post(parsed.path, query, body_data, file_data,
                                                   relay_secret=self.headers.get('X-MAERS-Relay-Key'))
-                operation_status.finish(identity, code < 400)
+                operation_status.finish(identity, code < 400, paused=isinstance(data, dict) and data.get('paused') is True)
                 self._send_json(code, data)
             
         except ConnectionError:
@@ -355,6 +406,29 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if operation_status.snapshot(identity)['state'] == 'running':
                 operation_status.finish(identity, False)
 
+    def _receive_local_media(self, length):
+        identity = operation_status.start()
+        success = False
+        try:
+            with operation_status.bind(identity), private_session.context():
+                private_session.require_ready(local_av.UPLOAD_PATH)
+                operation_status.update('正在接收媒体文件')
+                result = local_av.receive(self.rfile, length)
+            success = True
+            self._send_json(200, result)
+        except PermissionError as error:
+            self._reject(403, str(error), 'private_admin_required')
+        except ValueError as error:
+            self._reject(400, str(error))
+        except TimeoutError:
+            self._reject(408, '媒体文件上传超时')
+        except ConnectionError:
+            self.close_connection = True
+        except OSError:
+            self._reject(500, '无法保存媒体文件，请检查目录和磁盘空间')
+        finally:
+            operation_status.finish(identity, success)
+
     def do_OPTIONS(self):
         if self.headers.get('Origin') not in self.server.allowed_origins:
             return self._reject(403, 'Trusted Origin required')
@@ -362,7 +436,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._reject(405, 'Method not allowed')
         requested = {value.strip().lower() for value in
                      self.headers.get('Access-Control-Request-Headers', '').split(',') if value.strip()}
-        if not requested <= {'content-type', 'x-maers-token', 'x-maers-client'}:
+        if not requested <= {'content-type', 'x-maers-token', 'x-maers-client', 'x-maers-relay-key'}:
             return self._reject(403, 'Request headers not allowed')
         self.send_response(204)
         self.send_header('Access-Control-Allow-Methods', 'GET, POST')
@@ -389,12 +463,26 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def _send_json(self, code, data):
         private = private_session
-        if private and private.active():
-            data = private.view(data)
         payload = json.dumps(data).encode('utf-8')
+        if code >= 400 and self.command == 'POST' and isinstance(data, dict):
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path.rstrip('/') == '/api/relay/cloud-resource':
+                key = urllib.parse.parse_qs(parsed.query).get('_relay_key', [''])[0]
+                if not re.fullmatch(r'sync_request_[a-zA-Z0-9_-]{1,80}', key):
+                    key = '-'
+                message = str(data.get('error') or '合并失败')
+                for header in ('X-MAERS-Relay-Key', 'X-MAERS-Token', 'Cookie'):
+                    if secret := self.headers.get(header):
+                        message = message.replace(secret, '[已隐藏]')
+                message = re.sub(r'enc:[A-Za-z0-9+/=.]+', '[已隐藏]', message)
+                self.log_message('云端草稿合并失败 %s HTTP %d %s', key, code, ' '.join(message.split())[:500])
         self.send_response(code)
-        if private and urllib.parse.urlsplit(self.path).path in ('/api/crypto/admin-session', '/api/crypto/admin-session/close', '/api/crypto/local-session') and code == 200:
-            self.send_header('Set-Cookie', private.cookie_header())
+        if private and code == 200:
+            path = urllib.parse.urlsplit(self.path).path
+            if path in ('/api/crypto/admin-session', '/api/crypto/local-session'):
+                self.send_header('Set-Cookie', private.entry_cookie_header())
+            if path in ('/api/crypto/admin-session', '/api/crypto/admin-session/close', '/api/crypto/local-session'):
+                self.send_header('Set-Cookie', private.cookie_header())
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
@@ -443,4 +531,3 @@ if __name__ == '__main__':
                 httpd.serve_forever()
         except KeyboardInterrupt:
             pass
-
